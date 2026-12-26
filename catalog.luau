@@ -88,17 +88,49 @@ local function parse_source(url: string, repo_field: any): (string?, string?, st
 	return nil, nil, nil
 end
 
-function C.normalize_source_key(url: string?, path: string?): string?
-	if not url then
-		return nil
+local function github_parts(url: string?): (string?, string?)
+	if type(url) ~= "string" then
+		return nil, nil
 	end
-	local owner, repo = string.match(url, "^https://github%.com/([^/]+)/([^/]+)")
-	if not owner then
-		return nil
+	local u = C.trim(url)
+	u = string.gsub(u, "^https?://", "")
+	u = string.gsub(u, "^ssh://[^@]+@", "")
+	u = string.gsub(u, "^git@", "")
+	local owner, repo = string.match(u, "^github%.com[:/]([^/]+)/([^/]+)")
+	if not owner or not repo or owner == "" then
+		return nil, nil
 	end
 	repo = string.gsub(repo, "%.git$", "")
+	if repo == "" then
+		return nil, nil
+	end
+	return owner, repo
+end
+
+-- "github.com/OWNER/REPO[/PATH]" for a repository URL and an optional subpath.
+function C.github_source(url: string?, path: string?): string?
+	local owner, repo = github_parts(url)
+	if not owner or not repo then
+		return nil
+	end
+	local source = "github.com/" .. owner .. "/" .. repo
+	if type(path) == "string" and path ~= "" then
+		local p = string.gsub(path, "^/+", "")
+		p = string.gsub(p, "/+$", "")
+		if p ~= "" then
+			source ..= "/" .. p
+		end
+	end
+	return source
+end
+
+function C.normalize_source_key(url: string?, path: string?): string?
+	local owner, repo = github_parts(url)
+	if not owner or not repo then
+		return nil
+	end
 	local key = string.lower(owner .. "/" .. repo)
-	if path and path ~= "" then
+	if type(path) == "string" and path ~= "" then
 		local p = string.gsub(path, "^/+", "")
 		p = string.gsub(p, "/+$", "")
 		if p ~= "" then

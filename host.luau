@@ -18,6 +18,10 @@ local CACHE_VERSION = 2
 local MAX_QUERY_BYTES = 160
 local MAX_IMAGE_BYTES = 8 * 1024 * 1024
 local CLI_TIMEOUT_MS = 120000
+local REMOTE_TIMEOUT_MS = 15000
+local REMOTE_TTL = 300
+local CATALOG_REFRESH_CHECK_MS = 15 * 60 * 1000
+local CATALOG_TTL = 30 * 60
 
 local LIST_PREFIX = "main.body.listpane.list."
 local SEARCH_ID = "main.toolbar.search"
@@ -48,7 +52,26 @@ type Busy = {
 	plugin_id: string?,
 	source_key: string?,
 	started: number,
+	total: number?,
+	done: number?,
 }
+
+type RemoteHead = {
+	checking: boolean?,
+	failed: boolean?,
+	commit: string?,
+	checked_at: number,
+}
+
+type UpdateJob = {
+	plugin_id: string,
+	name: string,
+	source: string,
+	from_commit: string?,
+	to_commit: string?,
+}
+
+type TabQuery = { text: string, cursor: number }
 
 type Confirm = {
 	act: string,
@@ -77,15 +100,20 @@ type State = {
 	tab: string,
 	query: string,
 	query_cursor: number,
+	queries: { [string]: TabQuery },
 	category: string,
 	sort: string,
 	selected: string?,
 	detail_open: boolean,
 	searching: boolean,
+	help_open: boolean,
+	problems_open: boolean,
 	images: { [string]: ImageState },
+	remote_heads: { [string]: RemoteHead },
 	confirm: Confirm?,
 	busy: Busy?,
 	busy_checks: number,
+	update_queue: { UpdateJob },
 	error: ErrorInfo?,
 }
 
@@ -251,7 +279,13 @@ local function validate_busy(saved: any): Busy?
 		return nil
 	end
 	local op = saved.op
-	if op ~= "install" and op ~= "update" and op ~= "remove" and op ~= "unlink" then
+	if
+		op ~= "install"
+		and op ~= "update"
+		and op ~= "remove"
+		and op ~= "unlink"
+		and op ~= "update_all"
+	then
 		return nil
 	end
 	if type(saved.key) ~= "string" or type(saved.name) ~= "string" then
@@ -264,7 +298,33 @@ local function validate_busy(saved: any): Busy?
 		plugin_id = if type(saved.plugin_id) == "string" then saved.plugin_id else nil,
 		source_key = if type(saved.source_key) == "string" then saved.source_key else nil,
 		started = tonumber(saved.started) or 0,
+		total = if type(saved.total) == "number" then saved.total else nil,
+		done = if type(saved.done) == "number" then saved.done else nil,
 	}
+end
+
+local function validate_update_queue(saved: any): { UpdateJob }
+	local out: { UpdateJob } = {}
+	if type(saved) ~= "table" then
+		return out
+	end
+	for _, job in saved do
+		if
+			type(job) == "table"
+			and type(job.plugin_id) == "string"
+			and type(job.name) == "string"
+			and type(job.source) == "string"
+		then
+			table.insert(out, {
+				plugin_id = job.plugin_id,
+				name = job.name,
+				source = job.source,
+				from_commit = if type(job.from_commit) == "string" then job.from_commit else nil,
+				to_commit = if type(job.to_commit) == "string" then job.to_commit else nil,
+			})
+		end
+	end
+	return out
 end
 
 local function new_state(cx: BlockCx, saved: any): State
@@ -286,25 +346,51 @@ local function new_state(cx: BlockCx, saved: any): State
 		tab = "discover",
 		query = "",
 		query_cursor = 0,
+		queries = {
+			discover = { text = "", cursor = 0 },
+			installed = { text = "", cursor = 0 },
+		},
 		category = "all",
 		sort = "stars",
 		selected = nil,
 		detail_open = false,
 		searching = false,
+		help_open = false,
+		problems_open = false,
 		images = {},
+		remote_heads = {},
 		confirm = nil,
 		busy = nil,
 		busy_checks = 0,
+		update_queue = {},
 		error = nil,
 	}
 	if type(saved) == "table" then
 		if saved.tab == "installed" then
 			state.tab = "installed"
 		end
-		if type(saved.query) == "string" then
-			state.query = single_line(saved.query)
+		if type(saved.queries) == "table" then
+			for _, tab in { "discover", "installed" } do
+				local q = saved.queries[tab]
+				if type(q) == "table" and type(q.text) == "string" then
+					local text = single_line(q.text)
+					local len = utf16_len(text)
+					state.queries[tab] = {
+						text = text,
+						cursor = math.clamp(tonumber(q.cursor) or len, 0, len),
+					}
+				elseif type(q) == "string" then
+					local text = single_line(q)
+					state.queries[tab] = { text = text, cursor = utf16_len(text) }
+				end
+			end
+		elseif type(saved.query) == "string" then
+			local text = single_line(saved.query)
+			state.queries[state.tab] = { text = text, cursor = utf16_len(text) }
 		end
-		state.query_cursor = utf16_len(state.query)
+		local active = state.queries[state.tab]
+		state.query = active.text
+		state.query_cursor = active.cursor
 		if type(saved.category) == "string" and saved.category ~= "" then
 			state.category = saved.category
 		end
@@ -315,14 +401,22 @@ local function new_state(cx: BlockCx, saved: any): State
 			state.selected = saved.selected
 		end
 		state.busy = validate_busy(saved.busy)
+		if state.busy and state.busy.op == "update_all" then
+			state.update_queue = validate_update_queue(saved.update_queue)
+		end
 	end
 	return state
 end
 
 local function save_state(state: State): any
+	local queries: any = {}
+	for tab, q in pairs(state.queries) do
+		queries[tab] = { text = q.text, cursor = q.cursor }
+	end
+	queries[state.tab] = { text = state.query, cursor = state.query_cursor }
 	local out: any = {
 		tab = state.tab,
-		query = state.query,
+		queries = queries,
 		category = state.category,
 		sort = state.sort,
 	}
@@ -332,7 +426,25 @@ local function save_state(state: State): any
 	if state.busy then
 		out.busy = state.busy
 	end
+	if state.busy and state.busy.op == "update_all" then
+		out.update_queue = state.update_queue
+	end
 	return out
+end
+
+local function stash_query(state: State)
+	state.queries[state.tab] = { text = state.query, cursor = state.query_cursor }
+end
+
+local function load_tab_query(state: State)
+	local q = state.queries[state.tab]
+	if q then
+		state.query = q.text
+		state.query_cursor = math.clamp(q.cursor, 0, utf16_len(q.text))
+	else
+		state.query = ""
+		state.query_cursor = 0
+	end
 end
 
 local function rebuild_index(state: State)
@@ -497,11 +609,13 @@ local function fetch_image(state: State, entry: any)
 		end
 		if result.error or result.status ~= 200 or #result.body == 0 or #result.body > MAX_IMAGE_BYTES then
 			state.images[key] = { failed = true }
+			state.cx:render()
 			return
 		end
 		local mime = mime_from(url, result.headers)
 		if not mime then
 			state.images[key] = { failed = true }
+			state.cx:render()
 			return
 		end
 		local ok, blob = pcall(function()
@@ -512,6 +626,7 @@ local function fetch_image(state: State, entry: any)
 			state.cx:render()
 		else
 			state.images[key] = { failed = true }
+			state.cx:render()
 		end
 	end)
 end
@@ -529,6 +644,24 @@ local function request_image(state: State, row: any)
 		return
 	end
 	fetch_image(state, entry)
+end
+
+local function open_shot(state: State, cx: BlockCx)
+	local row = selected_row(state)
+	local entry = if row then row.entry else nil
+	if entry and type(entry.screenshot) == "string" and entry.screenshot ~= "" then
+		cx:open(entry.screenshot)
+	end
+end
+
+local function retry_shot(state: State)
+	local row = selected_row(state)
+	local entry = if row then row.entry else nil
+	if entry and type(entry.screenshot) == "string" and entry.screenshot ~= "" then
+		state.images[entry.key] = nil
+		request_image(state, row)
+		state.cx:render()
+	end
 end
 
 local function sync_selection(state: State)
@@ -699,6 +832,139 @@ end
 
 -- ------------------------------------------------------------------ installed plugins
 
+local function read_text_file(path: string, limit: number): string?
+	if not tern.fs.exists(path) then
+		return nil
+	end
+	local ok, text = pcall(tern.fs.read, path, limit)
+	if ok and type(text) == "string" then
+		return text
+	end
+	return nil
+end
+
+local function trim_trailing_slash(path: string): string
+	local out = string.gsub(path, "/+$", "")
+	if out == "" then
+		return "/"
+	end
+	return out
+end
+
+local function parent_dir(path: string): string?
+	local clean = trim_trailing_slash(path)
+	if clean == "/" then
+		return nil
+	end
+	local parent = string.match(clean, "^(.*)/[^/]+$")
+	if parent == nil then
+		return nil
+	end
+	if parent == "" then
+		return "/"
+	end
+	return parent
+end
+
+local function join_dir(dir: string, name: string): string
+	if dir == "/" then
+		return "/" .. name
+	end
+	return dir .. "/" .. name
+end
+
+local function relative_inside(root: string, path: string): string?
+	local clean_root = trim_trailing_slash(root)
+	local clean_path = trim_trailing_slash(path)
+	if clean_path == clean_root then
+		return ""
+	end
+	if clean_root == "/" then
+		if string.sub(clean_path, 1, 1) == "/" then
+			return string.sub(clean_path, 2)
+		end
+		return nil
+	end
+	local prefix = clean_root .. "/"
+	if string.sub(clean_path, 1, #prefix) == prefix then
+		return string.sub(clean_path, #prefix + 1)
+	end
+	return nil
+end
+
+local function git_config_path(dot_git: string): string
+	local content = read_text_file(dot_git, 4096)
+	if content then
+		local target = string.match(content, "^gitdir:%s*([^\r\n]+)")
+		if target then
+			target = catalog.trim(target)
+			if string.sub(target, 1, 1) ~= "/" then
+				local base = parent_dir(dot_git) or "."
+				target = join_dir(base, target)
+			end
+			return join_dir(target, "config")
+		end
+	end
+	return join_dir(dot_git, "config")
+end
+
+local function git_origin_url(config: string): string?
+	local in_origin = false
+	for raw_line in string.gmatch(config .. "\n", "([^\n]*)\n") do
+		local line = catalog.trim((string.gsub(raw_line, "\r$", "")))
+		if line ~= "" and string.sub(line, 1, 1) ~= "#" and string.sub(line, 1, 1) ~= ";" then
+			local section = string.match(line, "^%[(.+)%]$")
+			if section then
+				in_origin = string.lower(section) == 'remote "origin"'
+			elseif in_origin then
+				local url = string.match(line, "^url%s*=%s*(.-)%s*$")
+				if url and url ~= "" then
+					return url
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- Derives the catalog source key of a linked checkout from its git origin and
+-- the subdirectory it lives in, so Discover recognizes the link as installed.
+local function linked_checkout_source(link_path: string?): string?
+	if type(link_path) ~= "string" or link_path == "" then
+		return nil
+	end
+	local start = trim_trailing_slash(link_path)
+	local dir = start
+	local root: string? = nil
+	local dot_git: string? = nil
+	for _ = 1, 48 do
+		local candidate = join_dir(dir, ".git")
+		if tern.fs.exists(candidate) then
+			root = dir
+			dot_git = candidate
+			break
+		end
+		local parent = parent_dir(dir)
+		if not parent or parent == dir then
+			break
+		end
+		dir = parent
+	end
+	if not root or not dot_git then
+		return nil
+	end
+	local config = read_text_file(git_config_path(dot_git), 65536)
+	if not config then
+		return nil
+	end
+	local url = git_origin_url(config)
+	if not url then
+		return nil
+	end
+	local sub = relative_inside(root, start) or ""
+	return catalog.normalize_source_key(url, sub)
+end
+
 local function parse_installed(raw: any, plugins_dir: string): any
 	if type(raw) ~= "table" then
 		return nil
@@ -736,6 +1002,7 @@ local function parse_installed(raw: any, plugins_dir: string): any
 				rec.linked = true
 				rec.link_path = catalog.trim(text)
 				rec.dir = rec.link_path
+				rec.source_key = linked_checkout_source(rec.link_path)
 			end
 		end
 		local origin_file = plugins_dir .. "/" .. id .. "/.tern-origin.json"
@@ -790,15 +1057,164 @@ local function busy_succeeded(state: State, busy: Busy): boolean
 	return state.installed[busy.plugin_id or ""] == nil
 end
 
-local refresh_installed: (State) -> ()
+-- ------------------------------------------------------------------ update checks
+
+local function installed_source(inst: any): string?
+	if type(inst) ~= "table" then
+		return nil
+	end
+	if type(inst.origin_url) == "string" and inst.origin_url ~= "" then
+		local source = catalog.github_source(inst.origin_url, inst.origin_path)
+		if source then
+			return source
+		end
+		if type(inst.origin_path) ~= "string" or inst.origin_path == "" then
+			return inst.origin_url
+		end
+	end
+	return nil
+end
+
+local function update_status(state: State, inst: any): string
+	if type(inst) ~= "table" or inst.linked or inst.id == SELF_ID then
+		return "none"
+	end
+	local head = state.remote_heads[inst.id]
+	if not head then
+		return "unknown"
+	end
+	if head.commit and type(inst.origin_commit) == "string" and inst.origin_commit ~= "" then
+		if head.commit == inst.origin_commit then
+			return "current"
+		end
+		return "outdated"
+	end
+	return "unknown"
+end
+
+local function update_available(state: State, inst: any): boolean
+	return update_status(state, inst) == "outdated"
+end
+
+local function update_jobs_for(state: State): { any }
+	local out: { any } = {}
+	for _, inst in state.installed do
+		if update_available(state, inst) then
+			local entry = if inst.source_key then state.entry_by_key[inst.source_key] else nil
+			local source = if entry then entry.source else installed_source(inst)
+			if source then
+				table.insert(out, { inst = inst, entry = entry, source = source })
+			end
+		end
+	end
+	table.sort(out, function(a, b)
+		return string.lower(tostring(a.inst.name or a.inst.id)) < string.lower(tostring(b.inst.name or b.inst.id))
+	end)
+	return out
+end
+
+local function run_remote_head(url: string, cb: (string?) -> ())
+	local opts: ProcessOptions = {
+		timeout_ms = REMOTE_TIMEOUT_MS,
+		env = { GIT_TERMINAL_PROMPT = "0", NO_COLOR = "1" },
+	}
+	local ok = pcall(function()
+		tern.process.run({ "git", "ls-remote", url, "HEAD" }, opts, function(result: ProcessResult)
+			if result.status ~= 0 then
+				cb(nil)
+				return
+			end
+			local sha = string.match(result.stdout, "^(%x+)%s+HEAD")
+			cb(sha)
+		end)
+	end)
+	if not ok then
+		cb(nil)
+	end
+end
+
+local function refresh_remote_heads(state: State, force: boolean?)
+	local now = os.time()
+	for _, inst in state.installed do
+		local id = inst.id
+		if
+			not inst.linked
+			and id ~= SELF_ID
+			and type(inst.origin_url) == "string"
+			and inst.origin_url ~= ""
+		then
+			local head = state.remote_heads[id]
+			local due = force or not head or (not head.checking and now - head.checked_at >= REMOTE_TTL)
+			if due and not (head and head.checking) then
+				local previous = head
+				local request: RemoteHead = {
+					checking = true,
+					commit = if previous then previous.commit else nil,
+					failed = if previous then previous.failed else nil,
+					checked_at = if previous then previous.checked_at else 0,
+				}
+				state.remote_heads[id] = request
+				local url = inst.origin_url
+				if string.match(url, "^github%.com/") then
+					url = "https://" .. url
+				end
+				run_remote_head(url, function(sha: string?)
+					if not alive(state) or state.remote_heads[id] ~= request then
+						return
+					end
+					state.remote_heads[id] = {
+						checking = false,
+						commit = sha or request.commit,
+						failed = sha == nil,
+						checked_at = os.time(),
+					}
+					state.cx:render()
+				end)
+			end
+		end
+	end
+end
+
+local function busy_progress_text(busy: Busy): string
+	if busy.op == "install" then
+		return "Installing " .. busy.name .. "…"
+	elseif busy.op == "update" then
+		return "Updating " .. busy.name .. "…"
+	elseif busy.op == "remove" then
+		return "Removing " .. busy.name .. "…"
+	elseif busy.op == "unlink" then
+		return "Unlinking " .. busy.name .. "…"
+	elseif busy.op == "update_all" then
+		local total = busy.total or 0
+		local done = busy.done or 0
+		if total > 0 then
+			local current = math.min(done + 1, total)
+			return "Updating " .. busy.name .. "… (" .. tostring(current) .. " of " .. tostring(total) .. ")"
+		end
+		return "Updating plugins…"
+	end
+	return "Working…"
+end
+
+local refresh_installed: (State, boolean?) -> ()
+local run_update_next: (State) -> ()
+local finish_update_all: (State, boolean?) -> ()
+local resume_update_all: (State) -> ()
 
 local function resolve_busy(state: State)
 	local busy = state.busy
 	if not busy then
 		return
 	end
+	if busy.op == "update_all" then
+		resume_update_all(state)
+		return
+	end
 	if busy_succeeded(state, busy) then
 		state.cx:toast("success", busy_done_text(busy))
+		if busy.plugin_id then
+			state.remote_heads[busy.plugin_id] = nil
+		end
 		state.busy = nil
 		state.confirm = nil
 		state.error = nil
@@ -806,8 +1222,9 @@ local function resolve_busy(state: State)
 	end
 	state.busy_checks += 1
 	if state.busy_checks <= 3 then
+		local pending = busy
 		tern.timer(600, function()
-			if not alive(state) then
+			if not alive(state) or state.busy ~= pending then
 				return
 			end
 			refresh_installed(state)
@@ -815,13 +1232,15 @@ local function resolve_busy(state: State)
 		return
 	end
 	state.busy = nil
+	state.update_queue = {}
+	state.busy_checks = 0
 	state.error = {
 		title = "Couldn't confirm the plugin change",
 		detail = "Press R to refresh, or check Settings › Plugins.",
 	}
 end
 
-refresh_installed = function(state: State)
+refresh_installed = function(state: State, force_heads: boolean?)
 	if state.loading_installed or not alive(state) then
 		return
 	end
@@ -848,6 +1267,7 @@ refresh_installed = function(state: State)
 			state.installed_problem = why
 			if state.busy then
 				state.busy = nil
+				state.update_queue = {}
 				state.error = {
 					title = "Couldn't read installed plugins",
 					detail = why,
@@ -886,12 +1306,23 @@ refresh_installed = function(state: State)
 		state.plugin_problems = problems
 		state.installed_problem = nil
 		state.installed_loaded = true
+		if #problems == 0 then
+			state.problems_open = false
+		end
+		for id in pairs(state.remote_heads) do
+			if map[id] == nil then
+				state.remote_heads[id] = nil
+			end
+		end
 		rebuild_index(state)
 		if state.tab == "installed" or state.catalog_loaded then
 			sync_selection(state)
 		end
 		if state.busy then
 			resolve_busy(state)
+		end
+		if not (state.busy and state.busy.op == "update_all") then
+			refresh_remote_heads(state, force_heads == true)
 		end
 		state.cx:render()
 	end
@@ -905,6 +1336,124 @@ refresh_installed = function(state: State)
 		dir_res = result
 		done()
 	end)
+end
+
+finish_update_all = function(state: State, from_resume: boolean?)
+	local busy = state.busy
+	if not busy or busy.op ~= "update_all" then
+		return
+	end
+	local done = busy.done or 0
+	state.busy = nil
+	state.update_queue = {}
+	state.busy_checks = 0
+	state.error = nil
+	state.cx:save()
+	if done > 0 then
+		state.cx:toast("success", plural(done, "plugin updated", "plugins updated"))
+	end
+	if from_resume then
+		refresh_remote_heads(state, true)
+		state.cx:render()
+	else
+		refresh_installed(state, true)
+	end
+end
+
+run_update_next = function(state: State)
+	local busy = state.busy
+	if not busy or busy.op ~= "update_all" or not alive(state) then
+		return
+	end
+	local queue = state.update_queue
+	if #queue == 0 then
+		finish_update_all(state)
+		return
+	end
+	local job = queue[1]
+	busy.name = job.name
+	state.cx:save()
+	state.cx:render()
+	tern.timer(20, function()
+		if not alive(state) or state.busy ~= busy then
+			return
+		end
+		run_cmd({ tern_bin(), "plugin", "install", job.source, "--force" }, function(result: ProcessResult)
+			if not alive(state) or state.busy ~= busy then
+				return
+			end
+			if result.status == 0 then
+				table.remove(queue, 1)
+				busy.done = (busy.done or 0) + 1
+				state.busy_checks = 0
+				state.remote_heads[job.plugin_id] = nil
+				run_update_next(state)
+				return
+			end
+			local err = process_problem(result)
+			local done = busy.done or 0
+			state.busy = nil
+			state.update_queue = {}
+			state.busy_checks = 0
+			state.error = {
+				title = "Couldn't update " .. job.name,
+				detail = if done > 0
+					then plural(done, "plugin updated", "plugins updated") .. " before this. " .. err
+					else err,
+			}
+			state.cx:toast("error", state.error.title)
+			state.cx:save()
+			refresh_installed(state, true)
+			state.cx:render()
+		end)
+	end)
+end
+
+resume_update_all = function(state: State)
+	local busy = state.busy
+	if not busy or busy.op ~= "update_all" then
+		return
+	end
+	local queue = state.update_queue
+	if #queue == 0 then
+		finish_update_all(state, true)
+		return
+	end
+	local job = queue[1]
+	local inst = state.installed[job.plugin_id]
+	local current = if inst then inst.origin_commit else nil
+	local applied = current ~= nil and current ~= "" and current ~= (job.from_commit or "")
+	if not applied then
+		busy.name = job.name
+		state.busy_checks += 1
+		if state.busy_checks <= 3 then
+			local pending = busy
+			tern.timer(600, function()
+				if not alive(state) or state.busy ~= pending then
+					return
+				end
+				refresh_installed(state)
+			end)
+			return
+		end
+		state.busy = nil
+		state.update_queue = {}
+		state.busy_checks = 0
+		state.error = {
+			title = "Couldn't confirm the update of " .. job.name,
+			detail = "Press R to refresh, or check Settings › Plugins.",
+		}
+		state.cx:toast("error", state.error.title)
+		state.cx:save()
+		state.cx:render()
+		return
+	end
+	table.remove(queue, 1)
+	busy.done = (busy.done or 0) + 1
+	state.busy_checks = 0
+	state.remote_heads[job.plugin_id] = nil
+	state.cx:save()
+	run_update_next(state)
 end
 
 -- ------------------------------------------------------------------ operations
@@ -932,6 +1481,9 @@ local function start_operation(state: State, argv: { string }, busy: Busy)
 			if result.status == 0 then
 				local title = busy_done_text(busy)
 				local note = if busy.op == "remove" or busy.op == "unlink" then nil else "Latest version from GitHub"
+				if busy.plugin_id then
+					state.remote_heads[busy.plugin_id] = nil
+				end
 				cx:toast("success", title, note)
 				refresh_installed(state)
 				return
@@ -1005,62 +1557,139 @@ local function confirm_action(state: State, cx: BlockCx)
 	})
 end
 
-local function start_install(state: State, cx: BlockCx, update: boolean)
+local function start_install(state: State, cx: BlockCx): boolean
 	if state.busy then
-		return
+		return false
 	end
 	local row = selected_row(state)
 	local entry = if row then row.entry else nil
 	if not row or not entry then
-		return
+		return false
 	end
-	local inst = current_installed(state, row)
-	if update then
-		if not inst or inst.linked or inst.id == SELF_ID then
-			return
-		end
-	elseif inst then
-		return
-	end
-	if entry.status == "unavailable" then
-		return
+	if current_installed(state, row) or entry.status == "unavailable" then
+		return false
 	end
 	leave_search(state, cx)
-	local bin = tern_bin()
-	local argv: { string } = { bin, "plugin", "install", entry.source }
-	if update then
-		table.insert(argv, "--force")
-	end
-	start_operation(state, argv, {
-		op = if update then "update" else "install",
+	start_operation(state, { tern_bin(), "plugin", "install", entry.source }, {
+		op = "install",
 		key = row.key,
 		name = entry.name,
-		plugin_id = if inst then inst.id else nil,
+		plugin_id = nil,
 		source_key = entry.key,
 		started = os.time(),
 	})
+	return true
 end
 
-local function open_folder(state: State, cx: BlockCx)
-	local row = selected_row(state)
-	local inst = current_installed(state, row)
-	if not inst or not inst.dir or inst.dir == "" then
-		cx:toast("error", "No plugin folder found")
-		return
+local function start_update(state: State, cx: BlockCx): boolean
+	if state.busy then
+		return false
 	end
-	cx:open(inst.dir)
-end
-
-local function open_repo(state: State, cx: BlockCx)
 	local row = selected_row(state)
 	if not row then
-		return
+		return false
+	end
+	local inst = current_installed(state, row)
+	if not inst or inst.linked or inst.id == SELF_ID then
+		return false
+	end
+	local entry = row.entry
+	local source = if entry then entry.source else installed_source(inst)
+	if not source then
+		return false
+	end
+	leave_search(state, cx)
+	start_operation(state, { tern_bin(), "plugin", "install", source, "--force" }, {
+		op = "update",
+		key = row.key,
+		name = if entry then entry.name else inst.name,
+		plugin_id = inst.id,
+		source_key = if entry then entry.key else inst.source_key,
+		started = os.time(),
+	})
+	return true
+end
+
+local function start_update_all(state: State, cx: BlockCx): boolean
+	if state.busy then
+		return false
+	end
+	local jobs = update_jobs_for(state)
+	if #jobs == 0 then
+		state.cx:toast("info", "All installed plugins are up to date")
+		return false
+	end
+	local queue: { UpdateJob } = {}
+	for _, item in jobs do
+		local inst = item.inst
+		local head = state.remote_heads[inst.id]
+		table.insert(queue, {
+			plugin_id = inst.id,
+			name = inst.name,
+			source = item.source,
+			from_commit = if type(inst.origin_commit) == "string" then inst.origin_commit else nil,
+			to_commit = if head then head.commit else nil,
+		})
+	end
+	leave_search(state, cx)
+	state.confirm = nil
+	state.error = nil
+	state.update_queue = queue
+	local busy: Busy = {
+		op = "update_all",
+		key = "",
+		name = queue[1].name,
+		plugin_id = nil,
+		source_key = nil,
+		started = os.time(),
+		total = #queue,
+		done = 0,
+	}
+	state.busy = busy
+	state.busy_checks = 0
+	state.cx:save()
+	tern.timer(20, function()
+		if not alive(state) or state.busy ~= busy then
+			return
+		end
+		run_update_next(state)
+	end)
+	return true
+end
+
+local function row_folder(state: State, row: any): string?
+	local inst = current_installed(state, row)
+	if inst and type(inst.dir) == "string" and inst.dir ~= "" then
+		return inst.dir
+	end
+	return nil
+end
+
+local function row_repo_url(state: State, row: any): string?
+	if not row then
+		return nil
 	end
 	local url = if row.entry then row.entry.url else nil
 	if not url then
 		local inst = current_installed(state, row)
 		url = if inst and inst.origin_url then inst.origin_url else nil
 	end
+	return url
+end
+
+local function open_folder(state: State, cx: BlockCx)
+	local row = selected_row(state)
+	local dir = row_folder(state, row)
+	if not dir then
+		cx:toast("error", "No plugin folder found")
+		return
+	end
+	cx:open(dir)
+end
+
+local function open_repo(state: State, cx: BlockCx)
+	local row = selected_row(state)
+	local url = row_repo_url(state, row)
 	if url then
 		cx:open(url)
 	else
@@ -1156,9 +1785,9 @@ local function move_to(state: State, target: number): boolean
 	if state.selected ~= row.key then
 		state.selected = row.key
 		state.confirm = nil
+		state.error = nil
 		request_image(state, row)
 	end
-	state.detail_open = true
 	return true
 end
 
@@ -1187,9 +1816,12 @@ local function switch_tab(state: State, tab: string, cx: BlockCx)
 	if state.tab == tab then
 		return
 	end
+	stash_query(state)
 	state.tab = tab
+	load_tab_query(state)
 	state.detail_open = false
 	state.confirm = nil
+	state.error = nil
 	sync_selection(state)
 	if tab == "installed" and not state.loading_installed and not state.busy then
 		refresh_installed(state)
@@ -1202,6 +1834,7 @@ local function switch_category(state: State, category: string, cx: BlockCx)
 	state.category = category
 	state.detail_open = false
 	state.confirm = nil
+	state.error = nil
 	sync_selection(state)
 end
 
@@ -1213,6 +1846,7 @@ local function switch_sort(state: State, sort: string, cx: BlockCx)
 	state.sort = sort
 	state.detail_open = false
 	state.confirm = nil
+	state.error = nil
 	sync_selection(state)
 end
 
@@ -1223,8 +1857,9 @@ local function refresh_all(state: State, cx: BlockCx)
 	leave_search(state, cx)
 	state.catalog_problem = nil
 	state.installed_problem = nil
+	state.error = nil
 	refresh_catalog(state)
-	refresh_installed(state)
+	refresh_installed(state, true)
 end
 
 -- ------------------------------------------------------------------ keys
@@ -1232,7 +1867,6 @@ end
 local function search_key(state: State, key: Key, cx: BlockCx): boolean
 	if key.name == "escape" then
 		leave_search(state, cx)
-		clear_query(state)
 		return true
 	end
 	if key.name == "enter" then
@@ -1302,6 +1936,15 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 		return false
 	end
 	local k = string.lower(key.text or key.name)
+	if state.confirm then
+		if key.name == "enter" or k == "y" then
+			confirm_action(state, cx)
+			return true
+		elseif k == "n" then
+			clear_confirm(state)
+			return true
+		end
+	end
 	if key.name == "up" or k == "k" then
 		return move_by(state, -1)
 	elseif key.name == "down" or k == "j" then
@@ -1315,20 +1958,18 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 	elseif key.name == "end" or (k == "g" and key.shift) then
 		local rows = rows_for(state)
 		return move_to(state, #rows)
+	elseif k == "?" or key.name == "?" then
+		state.help_open = not state.help_open
+		return true
 	elseif k == "/" then
+		state.help_open = false
 		state.searching = true
 		state.query_cursor = utf16_len(state.query)
 		cx:frame({ { "focus", SEARCH_ID } })
 		return true
 	elseif key.name == "tab" or key.name == "backtab" then
 		local target = if state.tab == "discover" then "installed" else "discover"
-		state.tab = target
-		state.detail_open = false
-		state.confirm = nil
-		sync_selection(state)
-		if target == "installed" and not state.loading_installed and not state.busy then
-			refresh_installed(state)
-		end
+		switch_tab(state, target, cx)
 		return true
 	elseif key.name == "enter" then
 		if state.selected then
@@ -1337,13 +1978,48 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 		end
 		return false
 	elseif k == "i" and state.tab == "discover" then
-		start_install(state, cx, false)
-		return true
+		return start_install(state, cx)
+	elseif k == "u" then
+		if key.shift then
+			return start_update_all(state, cx)
+		end
+		return start_update(state, cx)
+	elseif k == "x" then
+		if state.busy then
+			return false
+		end
+		local row = selected_row(state)
+		local inst = current_installed(state, row)
+		if not row or not inst or inst.id == SELF_ID then
+			return false
+		end
+		ask_confirm(state, cx, if inst.linked then "unlink" else "remove")
+		return state.confirm ~= nil
+	elseif k == "o" then
+		local row = selected_row(state)
+		if row_repo_url(state, row) then
+			open_repo(state, cx)
+			return true
+		end
+		return false
+	elseif k == "f" then
+		local row = selected_row(state)
+		if row_folder(state, row) then
+			open_folder(state, cx)
+			return true
+		end
+		return false
 	elseif k == "r" then
+		if state.busy then
+			return false
+		end
 		refresh_all(state, cx)
 		return true
 	elseif key.name == "escape" then
-		if state.confirm then
+		if state.help_open then
+			state.help_open = false
+			return true
+		elseif state.confirm then
 			clear_confirm(state)
 			return true
 		elseif state.query ~= "" then
@@ -1393,9 +2069,15 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 		local item = ev.item
 		if string.sub(item, 1, #LIST_PREFIX) == LIST_PREFIX then
 			local key = string.sub(item, #LIST_PREFIX + 1)
+			local changed = state.selected ~= key
 			state.selected = key
-			state.detail_open = true
-			state.confirm = nil
+			if changed then
+				state.confirm = nil
+				state.error = nil
+			end
+			if ev.ev == "activate" then
+				state.detail_open = true
+			end
 			leave_search_keep(state, cx)
 			request_image(state, find_row(rows_for(state), key))
 		end
@@ -1406,9 +2088,11 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 		if act == "refresh" then
 			refresh_all(state, cx)
 		elseif act == "install" then
-			start_install(state, cx, false)
+			start_install(state, cx)
 		elseif act == "update" then
-			start_install(state, cx, true)
+			start_update(state, cx)
+		elseif act == "update_all" then
+			start_update_all(state, cx)
 		elseif act == "remove" then
 			ask_confirm(state, cx, "remove")
 		elseif act == "unlink" then
@@ -1421,6 +2105,16 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 			open_folder(state, cx)
 		elseif act == "open_repo" then
 			open_repo(state, cx)
+		elseif act == "open_shot" then
+			open_shot(state, cx)
+		elseif act == "retry_shot" then
+			retry_shot(state)
+		elseif act == "toggle_help" then
+			state.help_open = not state.help_open
+		elseif act == "close_help" then
+			state.help_open = false
+		elseif act == "toggle_problems" then
+			state.problems_open = not state.problems_open
 		elseif act == "back" then
 			state.detail_open = false
 			state.confirm = nil
@@ -1436,6 +2130,7 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 			state.category = "all"
 			state.detail_open = false
 			state.confirm = nil
+			state.error = nil
 			sync_selection(state)
 		end
 	end
@@ -1443,38 +2138,48 @@ end
 
 -- ------------------------------------------------------------------ view helpers
 
-local function status_badge(text: string, tone: string): Node
-	return ui.badge(text, tone)
+local function status_badge(text: string, tone: string, hint: string?): Node
+	local node = ui.badge(text, tone)
+	if hint then
+		local props: any = node.p or {}
+		props.title = hint
+		props.aria = hint
+		node.p = props
+	end
+	return node
 end
 
-local function installed_badges(inst: any): { Node }
+local function installed_badges(state: State, inst: any): { Node }
 	local out: { Node } = {}
 	if inst then
 		if inst.id == SELF_ID then
-			table.insert(out, status_badge("This plugin", "info"))
+			table.insert(out, status_badge("This plugin", "info", "The Plugin Store itself."))
 		elseif inst.linked then
-			table.insert(out, status_badge("Linked", "info"))
+			table.insert(out, status_badge("Linked", "info", "Loaded from a local checkout with tern plugin link."))
 		else
-			table.insert(out, status_badge("Installed", "success"))
+			table.insert(out, status_badge("Installed", "success", "An installed copy managed by the Plugin Store."))
+		end
+		if update_available(state, inst) then
+			table.insert(out, status_badge("Update available", "warning", "A newer commit is available on GitHub."))
 		end
 		if inst.status == "failed" then
-			table.insert(out, status_badge("Failed", "error"))
+			table.insert(out, status_badge("Failed", "error", "The plugin failed to load."))
 		elseif inst.status == "disabled" then
-			table.insert(out, status_badge("Disabled", "muted"))
+			table.insert(out, status_badge("Disabled", "muted", "The plugin is disabled."))
 		end
 	end
 	return out
 end
 
-local function catalog_badges(entry: any, inst: any): { Node }
-	local out = installed_badges(inst)
+local function catalog_badges(state: State, entry: any, inst: any): { Node }
+	local out = installed_badges(state, inst)
 	local status = entry.status
 	if status == "archived" then
-		table.insert(out, status_badge("Archived", "muted"))
+		table.insert(out, status_badge("Archived", "muted", "Archived on GitHub; kept for reference."))
 	elseif status == "inactive" then
-		table.insert(out, status_badge("Inactive", "warning"))
+		table.insert(out, status_badge("Inactive", "warning", "No recent activity on GitHub."))
 	elseif status == "unavailable" then
-		table.insert(out, status_badge("Unavailable", "error"))
+		table.insert(out, status_badge("Unavailable", "error", "The repository is unavailable; installation is disabled."))
 	end
 	return out
 end
@@ -1495,6 +2200,8 @@ local function folder_button(state: State, inst: any, labelled: boolean?): Node?
 			key = "open-folder",
 			icon = "folder-open",
 			variant = "quiet",
+			keys = { "f" },
+			title = "Open plugin folder (F)",
 			disabled = if state.busy ~= nil then "A plugin operation is in progress" else nil,
 			actions = { click = "open_folder" },
 		})
@@ -1503,7 +2210,7 @@ local function folder_button(state: State, inst: any, labelled: boolean?): Node?
 		key = "open-folder",
 		icon = "folder-open",
 		variant = "quiet",
-		title = "Open plugin folder",
+		title = "Open plugin folder (F)",
 		aria = "Open plugin folder",
 		disabled = if state.busy ~= nil then "A plugin operation is in progress" else nil,
 		actions = { click = "open_folder" },
@@ -1515,6 +2222,16 @@ local function blocked_reason(state: State, is_busy: boolean): string?
 		return "A plugin operation is in progress"
 	end
 	return nil
+end
+
+local function update_button_text(state: State, inst: any): (string, string)
+	local status = update_status(state, inst)
+	if status == "current" then
+		return "Reinstall", "Already at the latest commit; reinstall it from GitHub (U)"
+	elseif status == "outdated" then
+		return "Update", "Update to the latest commit from GitHub (U)"
+	end
+	return "Update", "Install the latest commit from GitHub (U)"
 end
 
 local function build_actions(state: State, row: any, entry: any, inst: any): Node
@@ -1534,6 +2251,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 				key = "install",
 				icon = "download",
 				variant = "primary",
+				keys = { "i" },
 				busy = busy,
 				disabled = if unavailable
 					then "This repository is unavailable"
@@ -1551,21 +2269,27 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 					key = "unlink",
 					icon = "trash",
 					variant = "danger",
+					keys = { "x" },
 					busy = busy,
 					disabled = blocked_reason(state, busy),
 					actions = { click = "unlink" },
 				}))
 			end
 		else
-			local busy = action_busy("update")
-			table.insert(buttons, ui.button("Update", {
-				key = "update",
-				icon = "refresh",
-				variant = "default",
-				busy = busy,
-				disabled = blocked_reason(state, busy),
-				actions = { click = "update" },
-			}))
+			if inst.id ~= SELF_ID then
+				local busy = action_busy("update")
+				local label, hint = update_button_text(state, inst)
+				table.insert(buttons, ui.button(label, {
+					key = "update",
+					icon = "refresh",
+					variant = "default",
+					keys = { "u" },
+					title = hint,
+					busy = busy,
+					disabled = blocked_reason(state, busy),
+					actions = { click = "update" },
+				}))
+			end
 			local folder = folder_button(state, inst)
 			if folder then
 				table.insert(buttons, folder)
@@ -1576,6 +2300,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 					key = "remove",
 					icon = "trash",
 					variant = "danger",
+					keys = { "x" },
 					busy = removing,
 					disabled = blocked_reason(state, removing),
 					actions = { click = "remove" },
@@ -1586,10 +2311,25 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 			key = "github",
 			icon = "open",
 			variant = "quiet",
+			keys = { "o" },
 			disabled = blocked_reason(state, false),
 			actions = { click = "open_repo" },
 		}))
 	elseif inst then
+		if not inst.linked and inst.id ~= SELF_ID and installed_source(inst) then
+			local busy = action_busy("update")
+			local label, hint = update_button_text(state, inst)
+			table.insert(buttons, ui.button(label, {
+				key = "update",
+				icon = "refresh",
+				variant = "default",
+				keys = { "u" },
+				title = hint,
+				busy = busy,
+				disabled = blocked_reason(state, busy),
+				actions = { click = "update" },
+			}))
+		end
 		local folder = folder_button(state, inst, true)
 		if folder then
 			table.insert(buttons, folder)
@@ -1601,6 +2341,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 				key = act,
 				icon = "trash",
 				variant = "danger",
+				keys = { "x" },
 				busy = busy,
 				disabled = blocked_reason(state, busy),
 				actions = { click = act },
@@ -1611,6 +2352,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 				key = "github",
 				icon = "open",
 				variant = "quiet",
+				keys = { "o" },
 				disabled = blocked_reason(state, false),
 				actions = { click = "open_repo" },
 			}))
@@ -1648,17 +2390,28 @@ local function build_confirm(state: State, row: any, inst: any): Node?
 			grow = 1,
 			spans = { ui.span(text, "warning") },
 		}),
-		ui.button("Cancel", {
-			key = "cancel",
-			variant = "quiet",
-			size = "sm",
-			actions = { click = "cancel_confirm" },
-		}),
-		ui.button(if remove then "Remove" else "Unlink", {
-			key = "confirm",
-			variant = "danger",
-			size = "sm",
-			actions = { click = "confirm_action" },
+		ui.node("row", {
+			key = "buttons",
+			role = "store.confirm-buttons",
+			gap = "xs",
+			align = "center",
+		}, {
+			ui.button("Cancel", {
+				key = "cancel",
+				variant = "quiet",
+				size = "sm",
+				keys = { "n" },
+				title = "Cancel (N or Esc)",
+				actions = { click = "cancel_confirm" },
+			}),
+			ui.button(if remove then "Remove" else "Unlink", {
+				key = "confirm",
+				variant = "danger",
+				size = "sm",
+				keys = { "y" },
+				title = "Confirm (Y or Enter)",
+				actions = { click = "confirm_action" },
+			}),
 		}),
 	})
 end
@@ -1672,22 +2425,71 @@ local function kv_node(key: string, items: { { any } }): Node
 	return node
 end
 
-local function build_shot(state: State, entry: any): Node?
-	if not entry or not entry.screenshot then
-		return nil
+local function build_shot(state: State, entry: any): { Node }
+	local out: { Node } = {}
+	if not entry or type(entry.screenshot) ~= "string" or entry.screenshot == "" then
+		return out
 	end
 	local image = state.images[entry.key]
 	if image and image.blob then
-		return ui.node("image", {
+		table.insert(out, ui.node("image", {
 			key = "shot",
 			role = "store.shot",
 			blob = image.blob,
 			alt = entry.name .. " screenshot",
 			w = 640,
 			h = 320,
-		})
+		}))
+	elseif image and image.failed then
+		table.insert(out, ui.node("row", {
+			key = "shot-failed",
+			role = "store.shot-placeholder",
+			gap = "sm",
+			align = "center",
+			justify = "between",
+		}, {
+			ui.node("text", {
+				key = "text",
+				role = "store.notice-text",
+				grow = 1,
+				spans = { ui.span("Screenshot couldn't be loaded.", "muted") },
+			}),
+			ui.button("Retry", {
+				key = "retry",
+				variant = "quiet",
+				size = "sm",
+				actions = { click = "retry_shot" },
+			}),
+		}))
+	else
+		table.insert(out, ui.node("row", {
+			key = "shot-loading",
+			role = "store.shot-placeholder",
+			align = "center",
+			justify = "center",
+		}, {
+			ui.node("text", {
+				key = "text",
+				spans = { ui.span("Loading screenshot…", "muted") },
+			}),
+		}))
 	end
-	return nil
+	table.insert(out, ui.node("row", {
+		key = "shot-actions",
+		role = "store.shot-actions",
+		gap = "sm",
+		align = "center",
+	}, {
+		ui.button("Open full size", {
+			key = "open-shot",
+			icon = "open",
+			variant = "quiet",
+			size = "sm",
+			title = "Open screenshot in your browser",
+			actions = { click = "open_shot" },
+		}),
+	}))
+	return out
 end
 
 local function catalog_detail(state: State, row: any, entry: any, inst: any): { Node }
@@ -1699,7 +2501,7 @@ local function catalog_detail(state: State, row: any, entry: any, inst: any): { 
 			spans = { ui.span(entry.name, "strong") },
 		}),
 	}
-	for _, badge in catalog_badges(entry, inst) do
+	for _, badge in catalog_badges(state, entry, inst) do
 		table.insert(title_children, badge)
 	end
 	table.insert(out, ui.node("row", {
@@ -1737,8 +2539,7 @@ local function catalog_detail(state: State, row: any, entry: any, inst: any): { 
 			spans = { ui.span("Load error: " .. inst.status_error, "error") },
 		}))
 	end
-	local shot = build_shot(state, entry)
-	if shot then
+	for _, shot in build_shot(state, entry) do
 		table.insert(out, shot)
 	end
 
@@ -1746,10 +2547,12 @@ local function catalog_detail(state: State, row: any, entry: any, inst: any): { 
 		{ "Stars", tostring(entry.stars) },
 		{ "Updated", if entry.pushed ~= "" then catalog.age_date(entry.pushed) else "—" },
 		{ "Category", entry.section_path },
+		{ "Source", entry.source },
 	}
 	if inst then
 		local kind = if inst.linked then "linked checkout" else "GitHub copy"
-		table.insert(meta_items, { "Installed", "v" .. inst.version .. "  ·  " .. kind })
+		local installed_text = if inst.version ~= "" then "v" .. inst.version .. "  ·  " .. kind else kind
+		table.insert(meta_items, { "Installed", installed_text })
 		local commit = short_commit(inst.origin_commit)
 		if commit then
 			table.insert(meta_items, { "Commit", commit })
@@ -1768,7 +2571,7 @@ local function installed_detail(state: State, row: any, inst: any): { Node }
 			spans = { ui.span(inst.name, "strong") },
 		}),
 	}
-	for _, badge in installed_badges(inst) do
+	for _, badge in installed_badges(state, inst) do
 		table.insert(title_children, badge)
 	end
 	table.insert(out, ui.node("row", {
@@ -1822,6 +2625,10 @@ local function installed_detail(state: State, row: any, inst: any): { Node }
 		end
 		if inst.origin_url then
 			table.insert(meta_items, { "Repository", inst.origin_url })
+			local source = installed_source(inst)
+			if source and type(inst.origin_path) == "string" and inst.origin_path ~= "" then
+				table.insert(meta_items, { "Source", source })
+			end
 			local commit = short_commit(inst.origin_commit)
 			if commit then
 				table.insert(meta_items, { "Commit", commit })
@@ -1858,7 +2665,7 @@ local function notice_node(
 	tone: string,
 	text: string,
 	detail: string?,
-	action: { label: string, act: string, busy: boolean?, disabled: boolean? }?
+	actions: { { label: string, act: string, busy: boolean?, disabled: boolean? } }?
 ): Node
 	local spans: { any } = { ui.span(text, if tone == "error" then "error" else "warning") }
 	if detail and detail ~= "" then
@@ -1872,15 +2679,17 @@ local function notice_node(
 			spans = spans,
 		}),
 	}
-	if action then
-		table.insert(children, ui.button(action.label, {
-			key = "action",
-			variant = "quiet",
-			size = "sm",
-			busy = action.busy,
-			disabled = action.disabled,
-			actions = { click = action.act },
-		}))
+	if actions then
+		for index, action in actions do
+			table.insert(children, ui.button(action.label, {
+				key = "action-" .. tostring(index),
+				variant = "quiet",
+				size = "sm",
+				busy = action.busy,
+				disabled = action.disabled,
+				actions = { click = action.act },
+			}))
+		end
 	end
 	return ui.node("row", {
 		key = key,
@@ -1898,29 +2707,50 @@ local function build_list(state: State, rows: { any }): Node
 		local inst = row.installed
 		local name: string
 		local description: string
-		local value: any = nil
+		local parts: { any } = {}
+		local function add(text: string, tone: string?)
+			if #parts > 0 then
+				table.insert(parts, "  ·  ")
+			end
+			table.insert(parts, ui.span(text, tone))
+		end
 		if entry then
 			name = entry.name
 			description = if entry.description ~= "" then entry.description else "No description provided."
 			if inst then
-				value = ui.span(if inst.linked then "Linked" else "Installed", if inst.linked then "muted" else "success")
+				if inst.linked then
+					add("Linked", "muted")
+				elseif update_available(state, inst) then
+					add("Update", "warning")
+				else
+					add("Installed", "success")
+				end
+			end
+			if state.tab == "discover" then
+				if state.sort == "stars" then
+					add("★ " .. catalog.compact_stars(entry.stars), "muted")
+				elseif state.sort == "updated" and entry.pushed ~= "" then
+					add(catalog.age_date(entry.pushed), "muted")
+				end
 			end
 		else
 			name = inst.name
 			description = if inst.description ~= "" then inst.description else "No description provided."
 			if inst.linked then
-				value = ui.span("Linked", "muted")
+				add("Linked", "muted")
 			elseif inst.status == "failed" then
-				value = ui.span("Failed", "error")
+				add("Failed", "error")
 			elseif inst.status == "disabled" then
-				value = ui.span("Disabled", "muted")
+				add("Disabled", "muted")
+			elseif update_available(state, inst) then
+				add("Update", "warning")
 			end
 		end
 		table.insert(items, ui.node("item", {
 			key = row.key,
 			label = name,
 			detail = description,
-			value = value,
+			value = if #parts > 0 then parts else nil,
 		}))
 	end
 	return ui.node("list", {
@@ -2019,7 +2849,7 @@ local function list_pane(state: State, rows: { any }): Node
 				},
 				"error"
 			))
-		elseif #state.installed == 0 and state.query == "" then
+		elseif #state.installed == 0 then
 			table.insert(children, empty_node(
 				"empty",
 				"package",
@@ -2090,6 +2920,74 @@ local function detail_pane(state: State, row: any): Node
 	}, children)
 end
 
+local KEYBOARD_HELP = {
+	{ "↑ / ↓, k / j", "Move the selection" },
+	{ "PgUp / PgDn", "Jump eight rows" },
+	{ "Home / End, g / G", "First or last plugin" },
+	{ "Enter", "Open details on narrow panes" },
+	{ "i", "Install the selected plugin" },
+	{ "u", "Update or reinstall the installed copy" },
+	{ "Shift+U", "Update all outdated plugins" },
+	{ "x", "Remove or unlink the installed copy" },
+	{ "o", "Open the repository on GitHub" },
+	{ "f", "Open the plugin folder" },
+	{ "/", "Search" },
+	{ "Tab", "Switch Discover and Installed" },
+	{ "r", "Refresh catalog and installed plugins" },
+	{ "y / n", "Confirm or cancel a pending action" },
+	{ "Esc", "Close a menu, leave search, go back or clear the query" },
+	{ "?", "Show or hide these shortcuts" },
+}
+
+local function help_node(): Node
+	local rows: { Node } = {}
+	for index, item in KEYBOARD_HELP do
+		table.insert(rows, ui.node("row", {
+			key = "help-row-" .. tostring(index),
+			role = "store.help-row",
+			gap = "sm",
+			align = "center",
+		}, {
+			ui.node("text", {
+				key = "keys",
+				role = "store.help-keys",
+				spans = { ui.span(item[1], "key") },
+			}),
+			ui.node("text", {
+				key = "desc",
+				role = "store.help-desc",
+				spans = { ui.span(item[2], "muted") },
+			}),
+		}))
+	end
+	return ui.node("col", {
+		key = "help",
+		role = "store.help",
+		gap = "sm",
+	}, {
+		ui.node("row", {
+			key = "help-head",
+			role = "store.help-head",
+			gap = "sm",
+			align = "center",
+		}, {
+			ui.node("text", {
+				key = "title",
+				role = "store.help-title",
+				grow = 1,
+				spans = { ui.span("Keyboard shortcuts", "strong") },
+			}),
+			ui.button("Close", {
+				key = "close",
+				variant = "quiet",
+				size = "sm",
+				actions = { click = "close_help" },
+			}),
+		}),
+		ui.node("col", { key = "grid", role = "store.help-grid" }, rows),
+	})
+end
+
 local function filter_menu(
 	state: State,
 	id: string,
@@ -2116,6 +3014,8 @@ local function filter_menu(
 		trigger = "quiet",
 		caret = true,
 		align = "end",
+		title = header .. ": " .. text,
+		aria = header,
 		items = items,
 	})
 end
@@ -2125,15 +3025,32 @@ end
 local function view(state: State): BlockView
 	local rows = rows_for(state)
 	local row = find_row(rows, state.selected)
+	local installed_count = 0
+	for _ in state.installed do
+		installed_count += 1
+	end
 
 	local fresh = if state.loading_catalog
 		then "Updating…"
 		elseif state.catalog_fetched_at
 			then "Updated " .. catalog.relative_time(state.catalog_fetched_at)
 			else ""
-	local subtitle_count = if state.catalog_loaded
-		then plural(#state.entries, "plugin", "plugins") .. " for Tern"
-		else "Community plugins for Tern"
+	local subtitle_count: string
+	if state.tab == "installed" then
+		if not state.installed_loaded then
+			subtitle_count = "Installed plugins"
+		elseif state.query ~= "" then
+			subtitle_count = tostring(#rows) .. " of " .. plural(installed_count, "installed plugin", "installed plugins")
+		else
+			subtitle_count = plural(installed_count, "installed plugin", "installed plugins")
+		end
+	elseif not state.catalog_loaded then
+		subtitle_count = "Community plugins for Tern"
+	elseif state.query ~= "" or state.category ~= "all" then
+		subtitle_count = tostring(#rows) .. " of " .. plural(#state.entries, "plugin", "plugins")
+	else
+		subtitle_count = plural(#state.entries, "plugin", "plugins") .. " for Tern"
+	end
 	local head_right: { Node } = {}
 	if fresh ~= "" then
 		table.insert(head_right, ui.node("text", {
@@ -2142,6 +3059,14 @@ local function view(state: State): BlockView
 			spans = { ui.span(fresh, "muted") },
 		}))
 	end
+	table.insert(head_right, ui.button("Shortcuts", {
+		key = "help",
+		variant = "quiet",
+		keys = { "?" },
+		title = "Keyboard shortcuts (?)",
+		on = state.help_open,
+		actions = { click = "toggle_help" },
+	}))
 	table.insert(head_right, ui.button(nil, {
 		key = "refresh",
 		icon = "refresh",
@@ -2186,10 +3111,6 @@ local function view(state: State): BlockView
 		}, head_right),
 	})
 
-	local installed_count = 0
-	for _ in state.installed do
-		installed_count += 1
-	end
 	local toolbar_children: { Node } = {
 		ui.node("tabs", {
 			key = "tabs",
@@ -2238,6 +3159,21 @@ local function view(state: State): BlockView
 			SORT_OPTIONS,
 			state.sort
 		))
+	else
+		local jobs = update_jobs_for(state)
+		local updating = state.busy ~= nil and state.busy.op == "update_all"
+		if #jobs > 0 or updating then
+			local label = if updating then "Updating…" else "Update all (" .. tostring(#jobs) .. ")"
+			table.insert(toolbar_children, ui.button(label, {
+				key = "update-all",
+				icon = "refresh",
+				variant = "default",
+				busy = updating,
+				disabled = if state.busy and not updating then "A plugin operation is in progress" else nil,
+				title = "Update all outdated plugins",
+				actions = { click = "update_all" },
+			}))
+		end
 	end
 	local toolbar = ui.node("row", {
 		key = "toolbar",
@@ -2255,10 +3191,12 @@ local function view(state: State): BlockView
 			state.catalog_problem.text,
 			state.catalog_problem.detail,
 			{
-				label = "Retry",
-				act = "refresh",
-				busy = state.loading_catalog,
-				disabled = state.loading_catalog,
+				{
+					label = "Retry",
+					act = "refresh",
+					busy = state.loading_catalog,
+					disabled = state.loading_catalog,
+				},
 			}
 		))
 	end
@@ -2295,22 +3233,63 @@ local function view(state: State): BlockView
 			"Couldn't read installed plugins.",
 			state.installed_problem,
 			{
-				label = "Retry",
-				act = "refresh",
-				busy = state.loading_installed,
-				disabled = state.loading_installed,
+				{
+					label = "Retry",
+					act = "refresh",
+					busy = state.loading_installed,
+					disabled = state.loading_installed,
+				},
 			}
 		))
 	end
 	if state.tab == "installed" and #state.plugin_problems > 0 then
+		local extra = #state.plugin_problems - 1
+		local detail = state.plugin_problems[1]
+		if not state.problems_open and extra > 0 then
+			detail ..= "  (+" .. tostring(extra) .. " more)"
+		end
 		table.insert(notices, notice_node(
 			"problems-notice",
 			"warning",
 			plural(#state.plugin_problems, "plugin package needs attention", "plugin packages need attention")
 				.. ".",
-			state.plugin_problems[1],
-			{ label = "Refresh", act = "refresh", busy = state.loading_installed, disabled = state.loading_installed }
+			detail,
+			{
+				{ label = if state.problems_open then "Hide" else "Details", act = "toggle_problems" },
+				{ label = "Refresh", act = "refresh", busy = state.loading_installed, disabled = state.loading_installed },
+			}
 		))
+		if state.problems_open then
+			local lines: { Node } = {}
+			for index, problem in state.plugin_problems do
+				table.insert(lines, ui.node("text", {
+					key = "problem-" .. tostring(index),
+					role = "store.problem",
+					spans = { ui.span(problem, "muted") },
+				}))
+			end
+			table.insert(notices, ui.node("col", {
+				key = "problems-panel",
+				role = "store.problems",
+				gap = "xs",
+			}, lines))
+		end
+	end
+	local progress: Node? = nil
+	if state.busy then
+		progress = ui.node("row", {
+			key = "progress",
+			role = "store.progress",
+			gap = "sm",
+			align = "center",
+		}, {
+			ui.node("text", {
+				key = "text",
+				role = "store.progress-text",
+				grow = 1,
+				spans = { ui.span(busy_progress_text(state.busy), "strong") },
+			}),
+		})
 	end
 
 	local body = ui.node("row", {
@@ -2324,6 +3303,12 @@ local function view(state: State): BlockView
 	})
 
 	local main_children: { Node } = { head, toolbar }
+	if progress then
+		table.insert(main_children, progress)
+	end
+	if state.help_open then
+		table.insert(main_children, help_node())
+	end
 	for _, notice in notices do
 		table.insert(main_children, notice)
 	end
@@ -2336,6 +3321,22 @@ end
 
 -- ------------------------------------------------------------------ block
 
+local function schedule_catalog_refresh(state: State)
+	tern.timer(CATALOG_REFRESH_CHECK_MS, function()
+		if not alive(state) then
+			return
+		end
+		if
+			not state.busy
+			and not state.loading_catalog
+			and os.time() - (state.catalog_fetched_at or 0) >= CATALOG_TTL
+		then
+			refresh_catalog(state)
+		end
+		schedule_catalog_refresh(state)
+	end)
+end
+
 tern.block.define("store", {
 	init = function(cx: BlockCx, _args: { string }, saved: any): State
 		local state = new_state(cx, saved)
@@ -2343,6 +3344,7 @@ tern.block.define("store", {
 		load_cache(state)
 		refresh_installed(state)
 		refresh_catalog(state)
+		schedule_catalog_refresh(state)
 		return state
 	end,
 	unmount = function(state: State, _cx: BlockCx)
