@@ -1,0 +1,14 @@
+schema = 1
+id = "plugin-store"
+name = "Plugin Store"
+version = "0.1.0"
+description = "Browse Awesome Tern and install, update or remove community plugins."
+icon = "package"
+host = "host.luau"
+window = "window.luau"
+styles = ["store.css"]
+
+[[blocks]]
+id = "store"
+title = "Plugin Store"
+icon = "package"
