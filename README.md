@@ -1,5 +1,6 @@
 # Plugin Store for Tern
 
+English | [简体中文](README.zh-CN.md)
 Browse [Awesome Tern](https://github.com/theblazehen/awesome-tern), inspect a plugin’s screenshots and details, and install, update or remove it without leaving [Tern](https://github.com/stencil-hq/tern).
 
 <picture>
