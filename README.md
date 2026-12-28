@@ -29,15 +29,16 @@ Tern finds its own CLI through `TERN_EXE`. For installs and updates, the host al
 ## Browse and install
 
 - **Discover** lists installable plugins from Awesome Tern with their description, category, stars and last push. Rows show the star count or last-push age matching the current sort.
-- **Search** matches names, descriptions, repositories and categories as you type. `/` jumps to the field. Discover and Installed keep separate queries, and the subtitle shows the result count while a search or category filter is active. `Esc` leaves search and keeps the query; press `Esc` again to clear it.
+- **Search** matches names, descriptions, repositories and categories as you type, highlights matches, and ranks name matches ahead of description or repository hits. `/` jumps to the field. Discover and Installed keep separate queries, and the subtitle shows the result count while a search or category filter is active. `Esc` leaves search and keeps the query; press `Esc` again to clear it.
 - **Categories** narrow the catalog to Agents, Workspace, Development, Media and fun, or Building for Tern. **Sort** switches between stars, recent pushes and name.
-- **Details** show a plugin’s full description, GitHub repository, category, stars, last push, install source and a screenshot when one is listed. Screenshots show a placeholder while loading, offer a retry if loading fails, and open full size in your browser. Installed plugins also show their linked or copied version and commit.
-- **Installed** lists every plugin in Tern’s plugin folder, including plugins that are not in the community catalog and local checkouts linked with `tern plugin link`.
-- **Update checks** compare each installed copy’s recorded commit with the repository’s latest commit on GitHub. Outdated plugins show **Update available**, and **Update all** or `Shift+U` updates every outdated copy in turn. An up-to-date copy offers **Reinstall**.
+- **Details** show a plugin’s full description, GitHub repository, category, stars, last push, install source and a screenshot when one is listed. Screenshots show a placeholder while loading, offer a retry if loading fails, and open full size in your browser. Installed plugins also show their linked or copied version and commit. Buttons copy the install source, commit, checkout or plugin folder.
+- **Installed** lists every plugin in Tern’s plugin folder, including plugins that are not in the community catalog and local checkouts linked with `tern plugin link`. It sorts outdated plugins first by default; switch to **Name** from the sort menu.
+- **Update checks** compare each installed copy’s recorded commit with the repository’s latest commit on GitHub. The **Installed** tab shows how many updates are available, the toolbar shows while checks run, and a failed check offers **Retry** instead of reporting plugins up to date. Outdated plugins show **Update available**, and **Update all** or `Shift+U` updates every outdated copy in turn. An up-to-date copy offers **Reinstall**.
 - **Installed copies** that are not in the catalog can still be updated from the origin recorded at install time. **Remove** asks for an inline confirmation (`y` / `n` work too).
 - **Linked checkouts** show **Linked** (in Discover too, when their git origin matches a catalog entry), their path and an **Unlink** action that leaves the checkout on disk.
 - The store hides its own **Remove** and **Update** actions so it cannot uninstall or replace itself while open.
-- Press `?` or **Shortcuts** for a keyboard shortcut reference in the store. Operation progress stays visible above the panes while an install, update or removal runs.
+- Operation progress stays visible above the panes with elapsed time and a **Cancel** button. A failed install, update or removal offers **Retry**, copies its details, and expands the full command output.
+- Press `?` or **Shortcuts** for a keyboard shortcut dialog; keys no longer act on the store behind it.
 
 Plugin changes run through the official `tern plugin` commands. Installed copies record their source in `.tern-origin.json`, so the store keeps track of what it installed even after a Tern restart. The catalog is cached in the plugin’s key-value store: reopening the store shows the cached list immediately and refreshes it in the background. When offline, the last catalog stays browsable.
 
@@ -60,7 +61,7 @@ Plugin changes run through the official `tern plugin` commands. Installed copies
 | `Tab` / `Shift+Tab` | Switch between Discover and Installed |
 | `r` | Refresh the catalog and installed plugins |
 | `?` | Show or hide the keyboard shortcuts |
-| `Esc` | Close shortcuts or a confirmation, leave search, go back, or clear the query |
+| `Esc` | Close shortcuts or a confirmation, go back from details, leave search, or clear the query |
 
 Clicking a row selects it; on compact panes a second tap (double-click) or **Enter** opens its detail view, and **Plugins** returns to the list.
 
@@ -83,6 +84,12 @@ Reload it in Tern with **Reload plugins** or:
 
 ```sh
 tern plugin reload plugin-store
+```
+
+Run the scenario tests with:
+
+```sh
+tern plugin test .
 ```
 
 ## License

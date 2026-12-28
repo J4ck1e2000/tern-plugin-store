@@ -1,0 +1,16 @@
+size 1280 800
+plugins run plugin.plugin-store.open
+plugins expect "Plugin Store"
+click "[data-id='main.head.head-right.help']"
+expect-node "[data-role='store.help-dialog']"
+expect-node "[data-role='store.help-dialog'] [data-role='store.help-row']"
+shot help-dialog
+# Escape closes the dialog; pressing ? then reopens it. If Escape had not
+# closed it, ? would close it and this wait would fail.
+key Escape
+key ?
+expect-node "[data-role='store.help-dialog'] [data-role='store.help-row']"
+# The header close button closes it too.
+click "[data-role='store.help-dialog'] button"
+key ?
+expect-node "[data-role='store.help-dialog'] [data-role='store.help-row']"

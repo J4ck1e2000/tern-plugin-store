@@ -219,6 +219,108 @@ function C.matches(haystack: string, terms: { string }): boolean
 	return true
 end
 
+-- Higher when the query matches the name more closely; 0 when any term is
+-- missing from the searchable fields. `terms` comes from `C.query_terms`.
+function C.relevance(
+	terms: { string },
+	name: string,
+	description: string,
+	repo: string,
+	section: string,
+	query: string
+): number
+	if #terms == 0 then
+		return 0
+	end
+	local n = string.lower(name)
+	local d = string.lower(description)
+	local r = string.lower(repo)
+	local s = string.lower(section)
+	local hay = n .. " " .. d .. " " .. r .. " " .. s
+	for _, term in terms do
+		if not string.find(hay, term, 1, true) then
+			return 0
+		end
+	end
+	local phrase = string.lower(C.trim(query))
+	local score = 0
+	if phrase ~= "" then
+		if n == phrase then
+			score += 1000
+		elseif string.sub(n, 1, #phrase) == phrase then
+			score += 400
+		elseif string.find(n, phrase, 1, true) then
+			score += 200
+		end
+		if string.find(d, phrase, 1, true) then
+			score += 30
+		end
+		if string.find(r, phrase, 1, true) then
+			score += 15
+		end
+		if string.find(s, phrase, 1, true) then
+			score += 10
+		end
+	end
+	for _, term in terms do
+		if n == term then
+			score += 80
+		elseif string.sub(n, 1, #term) == term then
+			score += 40
+		elseif string.find(n, term, 1, true) then
+			score += 25
+		end
+		if string.find(d, term, 1, true) then
+			score += 8
+		end
+		if string.find(r, term, 1, true) then
+			score += 4
+		end
+		if string.find(s, term, 1, true) then
+			score += 3
+		end
+	end
+	return score
+end
+
+-- Splits `text` into runs, marking runs that contain any of `terms`
+-- (case-insensitive) so the view can highlight search matches.
+function C.segments(text: string, terms: { string }): { { text: string, hit: boolean } }
+	local out: { { text: string, hit: boolean } } = {}
+	if #terms == 0 or text == "" then
+		table.insert(out, { text = text, hit = false })
+		return out
+	end
+	local lower = string.lower(text)
+	local cursor = 1
+	local length = #text
+	while cursor <= length do
+		local best_start: number? = nil
+		local best_end: number? = nil
+		for _, term in terms do
+			if term ~= "" then
+				local first, last = string.find(lower, term, cursor, true)
+				if first and last then
+					if not best_start or first < best_start or (first == best_start and last > (best_end or 0)) then
+						best_start = first
+						best_end = last
+					end
+				end
+			end
+		end
+		if not best_start or not best_end then
+			table.insert(out, { text = string.sub(text, cursor), hit = false })
+			break
+		end
+		if best_start > cursor then
+			table.insert(out, { text = string.sub(text, cursor, best_start - 1), hit = false })
+		end
+		table.insert(out, { text = string.sub(text, best_start, best_end), hit = true })
+		cursor = best_end + 1
+	end
+	return out
+end
+
 local function parse_list(text: string): { RawEntry }
 	local sections: { { indent: number, title: string } } = {}
 	local raw_entries: { RawEntry } = {}
@@ -333,10 +435,9 @@ function C.parse_catalog(text: string, meta: any): { any }
 								.. " "
 								.. repo_slug
 								.. " "
-								.. section_path
-								.. " "
-								.. key
-								.. " plugin"
+							.. section_path
+							.. " "
+							.. key
 						),
 					})
 				end

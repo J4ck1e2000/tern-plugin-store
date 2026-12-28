@@ -1,0 +1,7 @@
+size 1280 800
+plugins run plugin.plugin-store.open
+plugins expect "Plugin Store"
+expect-node "[data-id='main.toolbar.tabs']"
+expect-node "[data-id='main.toolbar.search']"
+expect-node "[data-id='main.head.head-right.help']"
+shot store-open

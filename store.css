@@ -151,22 +151,8 @@
 		font: 400 12px/17px var(--sans);
 		overflow-wrap: anywhere;
 	}
-	[data-role='store.help'] {
+	[data-role='store.meta-actions'] {
 		flex: none;
-		gap: 8px;
-		padding: 10px 12px;
-		border-radius: 10px;
-		background: var(--fill-1);
-		box-shadow: inset 0 0 0 1px var(--l1);
-		max-height: 250px;
-		overflow-y: auto;
-		scrollbar-width: thin;
-		scrollbar-color: var(--l3) transparent;
-	}
-	[data-role='store.help-title'] {
-		min-width: 0;
-		font: 600 12px/17px var(--sans);
-		color: var(--t1);
 	}
 	[data-role='store.help-grid'] {
 		display: grid;
@@ -418,9 +404,6 @@
 		}
 		[data-role='store.help-grid'] {
 			grid-template-columns: minmax(0, 1fr);
-		}
-		[data-role='store.help'] {
-			max-height: 210px;
 		}
 		.sf-input[data-id='main.toolbar.search'] {
 			order: -1;

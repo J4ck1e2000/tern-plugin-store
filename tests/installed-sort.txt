@@ -1,0 +1,10 @@
+size 1280 800
+plugins run plugin.plugin-store.open
+plugins expect "Plugin Store"
+click "[data-id='main.toolbar.tabs'] button:nth-of-type(2)"
+expect-node "[data-id='main.toolbar.installed-sort']"
+plugins expect "Outdated first"
+click "[data-id='main.toolbar.installed-sort']"
+expect-node "[role='menuitemradio']"
+shot installed-sort
+key Escape

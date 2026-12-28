@@ -28,6 +28,7 @@ local SEARCH_ID = "main.toolbar.search"
 local TABS_ID = "main.toolbar.tabs"
 local CATEGORY_ID = "main.toolbar.category"
 local SORT_ID = "main.toolbar.sort"
+local INSTALLED_SORT_ID = "main.toolbar.installed-sort"
 local SELF_ID = "plugin-store"
 
 local SORT_OPTIONS = {
@@ -39,6 +40,20 @@ local SORT_LABEL: { [string]: string } = {
 	stars = "Most stars",
 	updated = "Recently updated",
 	name = "Name",
+}
+local INSTALLED_SORT_OPTIONS = {
+	{ "outdated", "Outdated first" },
+	{ "name", "Name" },
+}
+local INSTALLED_SORT_LABEL: { [string]: string } = {
+	outdated = "Outdated first",
+	name = "Name",
+}
+local COPY_LABELS: { [string]: string } = {
+	source = "source",
+	commit = "commit",
+	checkout = "checkout path",
+	location = "plugin path",
 }
 
 type Problem = { tone: string, text: string, detail: string? }
@@ -80,7 +95,28 @@ type Confirm = {
 	name: string,
 }
 
-type ErrorInfo = { title: string, detail: string? }
+type ErrorInfo = { title: string, detail: string?, full: string?, retry: string? }
+
+type RetryOp = { argv: { string }, busy: Busy, update_all: boolean? }
+
+type ProcRun = {
+	child: any,
+	stdout: string,
+	cancelled: boolean?,
+	cancelling: boolean?,
+	timed_out: boolean?,
+	cancel: (() -> ())?,
+}
+
+type Finished = {
+	status: number,
+	stdout: string,
+	stderr: string,
+	timed_out: boolean,
+	cancelled: boolean,
+}
+
+type UpdateCounts = { eligible: number, outdated: number, checking: number, failed: number }
 
 type State = {
 	cx: BlockCx,
@@ -103,6 +139,7 @@ type State = {
 	queries: { [string]: TabQuery },
 	category: string,
 	sort: string,
+	installed_sort: string,
 	selected: string?,
 	detail_open: boolean,
 	searching: boolean,
@@ -113,8 +150,12 @@ type State = {
 	confirm: Confirm?,
 	busy: Busy?,
 	busy_checks: number,
+	busy_tick: boolean?,
+	proc: ProcRun?,
 	update_queue: { UpdateJob },
 	error: ErrorInfo?,
+	error_open: boolean,
+	retry_op: RetryOp?,
 }
 
 -- A pane ID survives Restart; the state object identifies this block run.
@@ -352,6 +393,7 @@ local function new_state(cx: BlockCx, saved: any): State
 		},
 		category = "all",
 		sort = "stars",
+		installed_sort = "outdated",
 		selected = nil,
 		detail_open = false,
 		searching = false,
@@ -362,8 +404,12 @@ local function new_state(cx: BlockCx, saved: any): State
 		confirm = nil,
 		busy = nil,
 		busy_checks = 0,
+		busy_tick = false,
+		proc = nil,
 		update_queue = {},
 		error = nil,
+		error_open = false,
+		retry_op = nil,
 	}
 	if type(saved) == "table" then
 		if saved.tab == "installed" then
@@ -397,6 +443,9 @@ local function new_state(cx: BlockCx, saved: any): State
 		if type(saved.sort) == "string" and SORT_LABEL[saved.sort] then
 			state.sort = saved.sort
 		end
+		if type(saved.installed_sort) == "string" and INSTALLED_SORT_LABEL[saved.installed_sort] then
+			state.installed_sort = saved.installed_sort
+		end
 		if type(saved.selected) == "string" then
 			state.selected = saved.selected
 		end
@@ -419,6 +468,7 @@ local function save_state(state: State): any
 		queries = queries,
 		category = state.category,
 		sort = state.sort,
+		installed_sort = state.installed_sort,
 	}
 	if state.selected then
 		out.selected = state.selected
@@ -474,6 +524,8 @@ local function categories_for(state: State): { { string } }
 	return out
 end
 
+local update_available: (State, any) -> boolean
+
 local function rows_for(state: State): { any }
 	local terms = catalog.query_terms(state.query)
 	local rows: { any } = {}
@@ -497,7 +549,15 @@ local function rows_for(state: State): { any }
 				})
 			end
 		end
+		local sort = state.installed_sort
 		table.sort(rows, function(a, b)
+			if sort == "outdated" then
+				local ua = if update_available(state, a.installed) then 0 else 1
+				local ub = if update_available(state, b.installed) then 0 else 1
+				if ua ~= ub then
+					return ua < ub
+				end
+			end
 			return string.lower(a.installed.name) < string.lower(b.installed.name)
 		end)
 		return rows
@@ -515,8 +575,29 @@ local function rows_for(state: State): { any }
 			})
 		end
 	end
+	local scores: { [string]: number } = {}
+	if #terms > 0 then
+		for _, row in rows do
+			local entry = row.entry
+			scores[row.key] = catalog.relevance(
+				terms,
+				entry.name,
+				entry.description,
+				entry.repo_label,
+				entry.section_path,
+				state.query
+			)
+		end
+	end
 	local sort = state.sort
 	table.sort(rows, function(a, b)
+		if #terms > 0 then
+			local sa = scores[a.key] or 0
+			local sb = scores[b.key] or 0
+			if sa ~= sb then
+				return sa > sb
+			end
+		end
 		local ea = a.entry
 		local eb = b.entry
 		if sort == "name" then
@@ -1092,8 +1173,41 @@ local function update_status(state: State, inst: any): string
 	return "unknown"
 end
 
-local function update_available(state: State, inst: any): boolean
+update_available = function(state: State, inst: any): boolean
 	return update_status(state, inst) == "outdated"
+end
+
+-- What the Installed tab can say about update checks right now.
+local function update_counts(state: State): UpdateCounts
+	local counts: UpdateCounts = { eligible = 0, outdated = 0, checking = 0, failed = 0 }
+	for _, inst in state.installed do
+		if
+			type(inst) == "table"
+			and not inst.linked
+			and inst.id ~= SELF_ID
+			and type(inst.origin_url) == "string"
+			and inst.origin_url ~= ""
+		then
+			counts.eligible += 1
+			local head = state.remote_heads[inst.id]
+			if update_status(state, inst) == "outdated" then
+				counts.outdated += 1
+			end
+			if head and head.checking then
+				counts.checking += 1
+			elseif head and head.failed then
+				counts.failed += 1
+			elseif not head then
+				counts.checking += 1
+			end
+		end
+	end
+	return counts
+end
+
+local function set_error(state: State, err: ErrorInfo)
+	state.error = err
+	state.error_open = false
 end
 
 local function update_jobs_for(state: State): { any }
@@ -1196,6 +1310,164 @@ local function busy_progress_text(busy: Busy): string
 	return "Working…"
 end
 
+local function busy_cancelled_text(busy: Busy): string
+	if busy.op == "install" then
+		return "Cancelled installing " .. busy.name
+	elseif busy.op == "update" then
+		return "Cancelled updating " .. busy.name
+	elseif busy.op == "remove" then
+		return "Cancelled removing " .. busy.name
+	elseif busy.op == "unlink" then
+		return "Cancelled unlinking " .. busy.name
+	elseif busy.op == "update_all" then
+		local done = busy.done or 0
+		if done > 0 then
+			return "Cancelled updating plugins (" .. plural(done, "plugin", "plugins") .. " updated)"
+		end
+		return "Cancelled updating plugins"
+	end
+	return "Cancelled"
+end
+
+local function busy_elapsed_text(busy: Busy): string
+	if not busy.started or busy.started <= 0 then
+		return ""
+	end
+	local seconds = math.max(0, os.time() - busy.started)
+	if seconds < 1 then
+		return ""
+	end
+	return tostring(seconds) .. "s"
+end
+
+-- Re-renders once a second while an operation runs so its elapsed time ticks.
+local function ensure_busy_tick(state: State)
+	if state.busy_tick then
+		return
+	end
+	state.busy_tick = true
+	local function tick()
+		if not alive(state) or not state.busy then
+			state.busy_tick = false
+			return
+		end
+		state.cx:render()
+		tern.timer(1000, tick)
+	end
+	tern.timer(1000, tick)
+end
+
+local function finished_problem(fin: Finished): string
+	if fin.timed_out then
+		return "The Tern CLI did not finish within two minutes and was stopped."
+	end
+	local text = if fin.stderr ~= "" then fin.stderr else fin.stdout
+	text = catalog.first_lines(text, 5)
+	if text ~= "" then
+		return text
+	end
+	return "Tern CLI exited with status " .. tostring(fin.status) .. "."
+end
+
+local function finished_full(fin: Finished): string
+	local text = if fin.stderr ~= "" then fin.stderr else fin.stdout
+	text = string.gsub(text, "\r\n", "\n")
+	text = catalog.trim(text)
+	if text ~= "" then
+		return text
+	end
+	return finished_problem(fin)
+end
+
+-- Runs a command through `tern.process.spawn` so it can be cancelled and its
+-- output kept for error details. `on_done` only runs while `state` is alive.
+local function start_child(state: State, argv: { string }, on_done: (Finished) -> ())
+	local run: ProcRun = { stdout = "", child = nil }
+	state.proc = run
+	local finished = false
+	local function finish(status: number, stderr: string, timed_out: boolean)
+		if finished then
+			return
+		end
+		finished = true
+		if state.proc == run then
+			state.proc = nil
+		end
+		if not alive(state) then
+			return
+		end
+		on_done({
+			status = status,
+			stdout = run.stdout,
+			stderr = stderr,
+			timed_out = timed_out,
+			cancelled = run.cancelled == true,
+		})
+	end
+	local ok, child = pcall(function()
+		return tern.process.spawn(argv, {
+			env = { GIT_TERMINAL_PROMPT = "0", NO_COLOR = "1" },
+			stdout = function(data: string)
+				if #run.stdout < 65536 then
+					run.stdout ..= data
+					if #run.stdout > 65536 then
+						run.stdout = string.sub(run.stdout, -65536)
+					end
+				end
+			end,
+			exit = function(result: SpawnExit)
+				finish(result.status, result.stderr, run.timed_out == true)
+			end,
+		})
+	end)
+	if not ok or child == nil then
+		run.stdout = if ok then "" else tostring(child)
+		finish(-1, if ok then "Couldn't start the Tern CLI." else tostring(child), false)
+		return
+	end
+	run.child = child
+	run.cancel = function()
+		if finished or run.cancelling then
+			return
+		end
+		run.cancelling = true
+		run.cancelled = true
+		if run.child then
+			pcall(function()
+				run.child:kill("terminate")
+			end)
+		end
+		tern.timer(2000, function()
+			if not finished and run.child then
+				pcall(function()
+					run.child:kill("kill")
+				end)
+			end
+		end)
+		state.cx:render()
+	end
+	tern.timer(CLI_TIMEOUT_MS, function()
+		if finished then
+			return
+		end
+		run.timed_out = true
+		if run.child then
+			pcall(function()
+				run.child:kill("kill")
+			end)
+		end
+	end)
+end
+
+local function cancel_operation(state: State): boolean
+	local run = state.proc
+	if not state.busy or not run or run.cancel == nil or run.cancelling then
+		return false
+	end
+	run.cancel()
+	return true
+end
+
 local refresh_installed: (State, boolean?) -> ()
 local run_update_next: (State) -> ()
 local finish_update_all: (State, boolean?) -> ()
@@ -1232,12 +1504,15 @@ local function resolve_busy(state: State)
 		return
 	end
 	state.busy = nil
+	state.proc = nil
 	state.update_queue = {}
 	state.busy_checks = 0
-	state.error = {
+	state.retry_op = nil
+	set_error(state, {
 		title = "Couldn't confirm the plugin change",
 		detail = "Press R to refresh, or check Settings › Plugins.",
-	}
+		retry = "refresh",
+	})
 end
 
 refresh_installed = function(state: State, force_heads: boolean?)
@@ -1267,11 +1542,14 @@ refresh_installed = function(state: State, force_heads: boolean?)
 			state.installed_problem = why
 			if state.busy then
 				state.busy = nil
+				state.proc = nil
 				state.update_queue = {}
-				state.error = {
+				state.retry_op = nil
+				set_error(state, {
 					title = "Couldn't read installed plugins",
 					detail = why,
-				}
+					retry = "refresh",
+				})
 			end
 			state.cx:render()
 			return
@@ -1345,9 +1623,12 @@ finish_update_all = function(state: State, from_resume: boolean?)
 	end
 	local done = busy.done or 0
 	state.busy = nil
+	state.proc = nil
 	state.update_queue = {}
 	state.busy_checks = 0
+	state.retry_op = nil
 	state.error = nil
+	state.error_open = false
 	state.cx:save()
 	if done > 0 then
 		state.cx:toast("success", plural(done, "plugin updated", "plugins updated"))
@@ -1378,11 +1659,23 @@ run_update_next = function(state: State)
 		if not alive(state) or state.busy ~= busy then
 			return
 		end
-		run_cmd({ tern_bin(), "plugin", "install", job.source, "--force" }, function(result: ProcessResult)
-			if not alive(state) or state.busy ~= busy then
+		start_child(state, { tern_bin(), "plugin", "install", job.source, "--force" }, function(fin: Finished)
+			if state.busy ~= busy then
 				return
 			end
-			if result.status == 0 then
+			if fin.cancelled then
+				state.busy = nil
+				state.proc = nil
+				state.update_queue = {}
+				state.busy_checks = 0
+				state.retry_op = nil
+				state.cx:toast("info", busy_cancelled_text(busy))
+				state.cx:save()
+				refresh_installed(state)
+				state.cx:render()
+				return
+			end
+			if fin.status == 0 and not fin.timed_out then
 				table.remove(queue, 1)
 				busy.done = (busy.done or 0) + 1
 				state.busy_checks = 0
@@ -1390,17 +1683,22 @@ run_update_next = function(state: State)
 				run_update_next(state)
 				return
 			end
-			local err = process_problem(result)
+			local err = finished_problem(fin)
+			local full = finished_full(fin)
 			local done = busy.done or 0
 			state.busy = nil
+			state.proc = nil
 			state.update_queue = {}
 			state.busy_checks = 0
-			state.error = {
+			state.retry_op = { argv = {}, busy = busy, update_all = true }
+			set_error(state, {
 				title = "Couldn't update " .. job.name,
 				detail = if done > 0
 					then plural(done, "plugin updated", "plugins updated") .. " before this. " .. err
 					else err,
-			}
+				full = full,
+				retry = "op",
+			})
 			state.cx:toast("error", state.error.title)
 			state.cx:save()
 			refresh_installed(state, true)
@@ -1437,12 +1735,15 @@ resume_update_all = function(state: State)
 			return
 		end
 		state.busy = nil
+		state.proc = nil
 		state.update_queue = {}
 		state.busy_checks = 0
-		state.error = {
+		state.retry_op = nil
+		set_error(state, {
 			title = "Couldn't confirm the update of " .. job.name,
 			detail = "Press R to refresh, or check Settings › Plugins.",
-		}
+			retry = "refresh",
+		})
 		state.cx:toast("error", state.error.title)
 		state.cx:save()
 		state.cx:render()
@@ -1464,8 +1765,11 @@ local function start_operation(state: State, argv: { string }, busy: Busy)
 	end
 	state.confirm = nil
 	state.error = nil
+	state.error_open = false
+	state.retry_op = { argv = argv, busy = busy }
 	state.busy = busy
 	state.busy_checks = 0
+	ensure_busy_tick(state)
 	local cx = state.cx
 	-- Save the pending operation before the CLI can ask the daemon to reload us.
 	cx:save()
@@ -1473,12 +1777,23 @@ local function start_operation(state: State, argv: { string }, busy: Busy)
 		if not alive(state) or state.busy ~= busy then
 			return
 		end
-		run_cmd(argv, function(result: ProcessResult)
-			if not alive(state) or state.busy ~= busy then
+		start_child(state, argv, function(fin: Finished)
+			if state.busy ~= busy then
 				return
 			end
 			state.busy = nil
-			if result.status == 0 then
+			state.proc = nil
+			if fin.cancelled then
+				state.retry_op = nil
+				cx:toast("info", busy_cancelled_text(busy))
+				refresh_installed(state)
+				cx:render()
+				return
+			end
+			if fin.status == 0 and not fin.timed_out then
+				state.retry_op = nil
+				state.error = nil
+				state.error_open = false
 				local title = busy_done_text(busy)
 				local note = if busy.op == "remove" or busy.op == "unlink" then nil else "Latest version from GitHub"
 				if busy.plugin_id then
@@ -1488,14 +1803,27 @@ local function start_operation(state: State, argv: { string }, busy: Busy)
 				refresh_installed(state)
 				return
 			end
-			state.error = {
+			set_error(state, {
 				title = busy_failed_text(busy),
-				detail = process_problem(result),
-			}
+				detail = finished_problem(fin),
+				full = finished_full(fin),
+				retry = "op",
+			})
 			cx:toast("error", state.error.title)
 			cx:render()
 		end)
 	end)
+end
+
+local function retry_busy(op: RetryOp): Busy
+	return {
+		op = op.busy.op,
+		key = op.busy.key,
+		name = op.busy.name,
+		plugin_id = op.busy.plugin_id,
+		source_key = op.busy.source_key,
+		started = os.time(),
+	}
 end
 
 local function leave_search(state: State, cx: BlockCx)
@@ -1616,7 +1944,14 @@ local function start_update_all(state: State, cx: BlockCx): boolean
 	end
 	local jobs = update_jobs_for(state)
 	if #jobs == 0 then
-		state.cx:toast("info", "All installed plugins are up to date")
+		local counts = update_counts(state)
+		if counts.checking > 0 then
+			state.cx:toast("info", "Still checking for updates")
+		elseif counts.failed > 0 then
+			state.cx:toast("error", "Couldn't check updates for " .. plural(counts.failed, "plugin", "plugins"))
+		else
+			state.cx:toast("info", "All installed plugins are up to date")
+		end
 		return false
 	end
 	local queue: { UpdateJob } = {}
@@ -1634,6 +1969,8 @@ local function start_update_all(state: State, cx: BlockCx): boolean
 	leave_search(state, cx)
 	state.confirm = nil
 	state.error = nil
+	state.error_open = false
+	state.retry_op = nil
 	state.update_queue = queue
 	local busy: Busy = {
 		op = "update_all",
@@ -1647,6 +1984,7 @@ local function start_update_all(state: State, cx: BlockCx): boolean
 	}
 	state.busy = busy
 	state.busy_checks = 0
+	ensure_busy_tick(state)
 	state.cx:save()
 	tern.timer(20, function()
 		if not alive(state) or state.busy ~= busy then
@@ -1695,6 +2033,59 @@ local function open_repo(state: State, cx: BlockCx)
 	else
 		cx:toast("error", "No repository link for this plugin")
 	end
+end
+
+local function meta_value(state: State, row: any, field: string): string?
+	if not row then
+		return nil
+	end
+	local entry = row.entry
+	local inst = current_installed(state, row)
+	if field == "source" then
+		if entry then
+			return entry.source
+		end
+		return if inst then installed_source(inst) else nil
+	elseif field == "commit" then
+		if inst and type(inst.origin_commit) == "string" and inst.origin_commit ~= "" then
+			return inst.origin_commit
+		end
+	elseif field == "checkout" then
+		if inst and inst.linked and type(inst.link_path) == "string" and inst.link_path ~= "" then
+			return inst.link_path
+		end
+	elseif field == "location" then
+		if inst and not inst.linked and type(inst.dir) == "string" and inst.dir ~= "" then
+			return inst.dir
+		end
+	end
+	return nil
+end
+
+local function copy_field(state: State, cx: BlockCx, field: string)
+	local row = selected_row(state)
+	local value = meta_value(state, row, field)
+	if not value then
+		cx:toast("error", "Nothing to copy")
+		return
+	end
+	cx:copy(value)
+	cx:toast("info", "Copied " .. (COPY_LABELS[field] or field))
+end
+
+local function copy_error(state: State, cx: BlockCx)
+	local err = state.error
+	if not err then
+		return
+	end
+	local text = err.title
+	if err.full and err.full ~= "" then
+		text ..= "\n" .. err.full
+	elseif err.detail and err.detail ~= "" then
+		text ..= "\n" .. err.detail
+	end
+	cx:copy(text)
+	cx:toast("info", "Copied error details")
 end
 
 -- ------------------------------------------------------------------ query editing
@@ -1786,6 +2177,7 @@ local function move_to(state: State, target: number): boolean
 		state.selected = row.key
 		state.confirm = nil
 		state.error = nil
+		state.error_open = false
 		request_image(state, row)
 	end
 	return true
@@ -1822,6 +2214,7 @@ local function switch_tab(state: State, tab: string, cx: BlockCx)
 	state.detail_open = false
 	state.confirm = nil
 	state.error = nil
+	state.error_open = false
 	sync_selection(state)
 	if tab == "installed" and not state.loading_installed and not state.busy then
 		refresh_installed(state)
@@ -1847,6 +2240,20 @@ local function switch_sort(state: State, sort: string, cx: BlockCx)
 	state.detail_open = false
 	state.confirm = nil
 	state.error = nil
+	state.error_open = false
+	sync_selection(state)
+end
+
+local function switch_installed_sort(state: State, sort: string, cx: BlockCx)
+	if not INSTALLED_SORT_LABEL[sort] then
+		return
+	end
+	leave_search(state, cx)
+	state.installed_sort = sort
+	state.detail_open = false
+	state.confirm = nil
+	state.error = nil
+	state.error_open = false
 	sync_selection(state)
 end
 
@@ -1858,8 +2265,30 @@ local function refresh_all(state: State, cx: BlockCx)
 	state.catalog_problem = nil
 	state.installed_problem = nil
 	state.error = nil
+	state.error_open = false
+	state.retry_op = nil
 	refresh_catalog(state)
 	refresh_installed(state, true)
+end
+
+local function retry_error(state: State, cx: BlockCx)
+	local err = state.error
+	if not err or state.busy then
+		return
+	end
+	state.error = nil
+	state.error_open = false
+	local op = state.retry_op
+	state.retry_op = nil
+	if err.retry == "op" and op then
+		if op.update_all then
+			start_update_all(state, cx)
+		else
+			start_operation(state, op.argv, retry_busy(op))
+		end
+		return
+	end
+	refresh_all(state, cx)
 end
 
 -- ------------------------------------------------------------------ keys
@@ -1929,6 +2358,13 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 	if not alive(state) then
 		return false
 	end
+	if state.help_open then
+		local help_key = string.lower(key.text or key.name)
+		if key.name == "escape" or help_key == "?" then
+			state.help_open = false
+		end
+		return true
+	end
 	if state.searching then
 		return search_key(state, key, cx)
 	end
@@ -1959,7 +2395,7 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 		local rows = rows_for(state)
 		return move_to(state, #rows)
 	elseif k == "?" or key.name == "?" then
-		state.help_open = not state.help_open
+		state.help_open = true
 		return true
 	elseif k == "/" then
 		state.help_open = false
@@ -2016,17 +2452,14 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 		refresh_all(state, cx)
 		return true
 	elseif key.name == "escape" then
-		if state.help_open then
-			state.help_open = false
-			return true
-		elseif state.confirm then
+		if state.confirm then
 			clear_confirm(state)
 			return true
-		elseif state.query ~= "" then
-			return clear_query(state)
 		elseif state.detail_open then
 			state.detail_open = false
 			return true
+		elseif state.query ~= "" then
+			return clear_query(state)
 		end
 		return false
 	end
@@ -2065,6 +2498,10 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 		switch_sort(state, ev.act, cx)
 		return
 	end
+	if ev.ev == "action" and ev.id == INSTALLED_SORT_ID and type(ev.act) == "string" then
+		switch_installed_sort(state, ev.act, cx)
+		return
+	end
 	if (ev.ev == "select" or ev.ev == "activate") and type(ev.item) == "string" then
 		local item = ev.item
 		if string.sub(item, 1, #LIST_PREFIX) == LIST_PREFIX then
@@ -2074,6 +2511,7 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 			if changed then
 				state.confirm = nil
 				state.error = nil
+				state.error_open = false
 			end
 			if ev.ev == "activate" then
 				state.detail_open = true
@@ -2110,7 +2548,10 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 		elseif act == "retry_shot" then
 			retry_shot(state)
 		elseif act == "toggle_help" then
-			state.help_open = not state.help_open
+			if not state.help_open then
+				leave_search(state, cx)
+				state.help_open = true
+			end
 		elseif act == "close_help" then
 			state.help_open = false
 		elseif act == "toggle_problems" then
@@ -2120,6 +2561,31 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 			state.confirm = nil
 		elseif act == "dismiss_error" then
 			state.error = nil
+			state.error_open = false
+			state.retry_op = nil
+		elseif act == "toggle_error_detail" then
+			if state.error then
+				state.error_open = not state.error_open
+			end
+		elseif act == "copy_error" then
+			copy_error(state, cx)
+		elseif act == "retry_error" then
+			retry_error(state, cx)
+		elseif act == "cancel_operation" then
+			cancel_operation(state)
+		elseif act == "recheck_updates" then
+			if not state.busy then
+				refresh_remote_heads(state, true)
+				state.cx:render()
+			end
+		elseif act == "copy_source" then
+			copy_field(state, cx, "source")
+		elseif act == "copy_commit" then
+			copy_field(state, cx, "commit")
+		elseif act == "copy_checkout" then
+			copy_field(state, cx, "checkout")
+		elseif act == "copy_location" then
+			copy_field(state, cx, "location")
 		elseif act == "browse" then
 			switch_tab(state, "discover", cx)
 		elseif act == "clear_search" then
@@ -2131,6 +2597,7 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 			state.detail_open = false
 			state.confirm = nil
 			state.error = nil
+			state.error_open = false
 			sync_selection(state)
 		end
 	end
@@ -2224,14 +2691,17 @@ local function blocked_reason(state: State, is_busy: boolean): string?
 	return nil
 end
 
-local function update_button_text(state: State, inst: any): (string, string)
+local function update_button_view(state: State, inst: any): (string, string, string?)
 	local status = update_status(state, inst)
+	local head = state.remote_heads[inst.id]
 	if status == "current" then
-		return "Reinstall", "Already at the latest commit; reinstall it from GitHub (U)"
+		return "Reinstall", "Already at the latest commit; reinstall it from GitHub (U)", nil
 	elseif status == "outdated" then
-		return "Update", "Update to the latest commit from GitHub (U)"
+		return "Update", "Update to the latest commit from GitHub (U)", nil
+	elseif head and head.checking then
+		return "Checking…", "Checking GitHub for the latest commit", "Checking for updates"
 	end
-	return "Update", "Install the latest commit from GitHub (U)"
+	return "Update", "Install the latest commit from GitHub (U)", nil
 end
 
 local function build_actions(state: State, row: any, entry: any, inst: any): Node
@@ -2278,7 +2748,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 		else
 			if inst.id ~= SELF_ID then
 				local busy = action_busy("update")
-				local label, hint = update_button_text(state, inst)
+				local label, hint, wait = update_button_view(state, inst)
 				table.insert(buttons, ui.button(label, {
 					key = "update",
 					icon = "refresh",
@@ -2286,7 +2756,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 					keys = { "u" },
 					title = hint,
 					busy = busy,
-					disabled = blocked_reason(state, busy),
+					disabled = blocked_reason(state, busy) or wait,
 					actions = { click = "update" },
 				}))
 			end
@@ -2318,7 +2788,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 	elseif inst then
 		if not inst.linked and inst.id ~= SELF_ID and installed_source(inst) then
 			local busy = action_busy("update")
-			local label, hint = update_button_text(state, inst)
+			local label, hint, wait = update_button_view(state, inst)
 			table.insert(buttons, ui.button(label, {
 				key = "update",
 				icon = "refresh",
@@ -2326,7 +2796,7 @@ local function build_actions(state: State, row: any, entry: any, inst: any): Nod
 				keys = { "u" },
 				title = hint,
 				busy = busy,
-				disabled = blocked_reason(state, busy),
+				disabled = blocked_reason(state, busy) or wait,
 				actions = { click = "update" },
 			}))
 		end
@@ -2423,6 +2893,36 @@ local function kv_node(key: string, items: { { any } }): Node
 	props.role = "store.meta"
 	node.p = props
 	return node
+end
+
+local function copy_actions_row(state: State, row: any): Node?
+	local buttons: { Node } = {}
+	local function add(field: string, act: string, label: string)
+		if meta_value(state, row, field) then
+			table.insert(buttons, ui.button(label, {
+				key = "copy-" .. field,
+				icon = "copy",
+				variant = "quiet",
+				size = "sm",
+				title = label,
+				actions = { click = act },
+			}))
+		end
+	end
+	add("source", "copy_source", "Copy source")
+	add("checkout", "copy_checkout", "Copy checkout")
+	add("location", "copy_location", "Copy location")
+	add("commit", "copy_commit", "Copy commit")
+	if #buttons == 0 then
+		return nil
+	end
+	return ui.node("row", {
+		key = "meta-actions",
+		role = "store.meta-actions",
+		gap = "xs",
+		align = "center",
+		wrap = true,
+	}, buttons)
 end
 
 local function build_shot(state: State, entry: any): { Node }
@@ -2558,6 +3058,10 @@ local function catalog_detail(state: State, row: any, entry: any, inst: any): { 
 			table.insert(meta_items, { "Commit", commit })
 		end
 	end
+	local copy_row = copy_actions_row(state, row)
+	if copy_row then
+		table.insert(out, copy_row)
+	end
 	table.insert(out, kv_node("meta", meta_items))
 	return out
 end
@@ -2635,6 +3139,10 @@ local function installed_detail(state: State, row: any, inst: any): { Node }
 			end
 		end
 	end
+	local copy_row = copy_actions_row(state, row)
+	if copy_row then
+		table.insert(out, copy_row)
+	end
 	table.insert(out, kv_node("meta", meta_items))
 	return out
 end
@@ -2697,11 +3205,39 @@ local function notice_node(
 		tone = if tone == "error" then "error" else "warning",
 		gap = "sm",
 		align = "center",
+		wrap = true,
 	}, children)
+end
+
+local function highlight_spans(text: string, terms: { string }): any
+	if #terms == 0 then
+		return text
+	end
+	local segments = catalog.segments(text, terms)
+	local any_hit = false
+	for _, segment in segments do
+		if segment.hit then
+			any_hit = true
+			break
+		end
+	end
+	if not any_hit then
+		return text
+	end
+	local out: { any } = {}
+	for _, segment in segments do
+		if segment.hit then
+			table.insert(out, ui.span(segment.text, "mark"))
+		else
+			table.insert(out, segment.text)
+		end
+	end
+	return out
 end
 
 local function build_list(state: State, rows: { any }): Node
 	local items: { Node } = {}
+	local terms = catalog.query_terms(state.query)
 	for _, row in rows do
 		local entry = row.entry
 		local inst = row.installed
@@ -2748,8 +3284,8 @@ local function build_list(state: State, rows: { any }): Node
 		end
 		table.insert(items, ui.node("item", {
 			key = row.key,
-			label = name,
-			detail = description,
+			label = highlight_spans(name, terms),
+			detail = highlight_spans(description, terms),
 			value = if #parts > 0 then parts else nil,
 		}))
 	end
@@ -2935,11 +3471,11 @@ local KEYBOARD_HELP = {
 	{ "Tab", "Switch Discover and Installed" },
 	{ "r", "Refresh catalog and installed plugins" },
 	{ "y / n", "Confirm or cancel a pending action" },
-	{ "Esc", "Close a menu, leave search, go back or clear the query" },
+	{ "Esc", "Close shortcuts, go back, leave search or clear the query" },
 	{ "?", "Show or hide these shortcuts" },
 }
 
-local function help_node(): Node
+local function help_layer(): Node
 	local rows: { Node } = {}
 	for index, item in KEYBOARD_HELP do
 		table.insert(rows, ui.node("row", {
@@ -2960,31 +3496,25 @@ local function help_node(): Node
 			}),
 		}))
 	end
-	return ui.node("col", {
-		key = "help",
-		role = "store.help",
-		gap = "sm",
-	}, {
-		ui.node("row", {
-			key = "help-head",
-			role = "store.help-head",
-			gap = "sm",
-			align = "center",
+	return ui.col({
+		ui.node("overlay", {
+			key = "help",
+			role = "store.help-dialog",
+			head = "Keyboard shortcuts",
+			size = "lg",
+			modal = true,
+			["end"] = "layer.help.close",
+			actions = { outside = "close_help" },
 		}, {
-			ui.node("text", {
-				key = "title",
-				role = "store.help-title",
-				grow = 1,
-				spans = { ui.span("Keyboard shortcuts", "strong") },
-			}),
 			ui.button("Close", {
 				key = "close",
 				variant = "quiet",
 				size = "sm",
+				keys = { "esc" },
 				actions = { click = "close_help" },
 			}),
+			ui.node("col", { key = "grid", role = "store.help-grid" }, rows),
 		}),
-		ui.node("col", { key = "grid", role = "store.help-grid" }, rows),
 	})
 end
 
@@ -3006,8 +3536,9 @@ local function filter_menu(
 			checked = value == option[1],
 		})
 	end
+	local key = if id == CATEGORY_ID then "category" elseif id == SORT_ID then "sort" else "installed-sort"
 	return ui.node("menu", {
-		key = if id == CATEGORY_ID then "category" else "sort",
+		key = key,
 		text = text,
 		icon = if id == CATEGORY_ID then "layers" else nil,
 		variant = "dense",
@@ -3022,6 +3553,20 @@ end
 
 -- ------------------------------------------------------------------ view
 
+local function installed_tab_label(count: number, outdated: number): { any }
+	local label: { any } = {
+		ui.span("Installed "),
+		ui.span(tostring(count), "muted"),
+	}
+	if outdated > 0 then
+		table.insert(
+			label,
+			ui.span("  ·  " .. tostring(outdated) .. if outdated == 1 then " update" else " updates", "warning")
+		)
+	end
+	return label
+end
+
 local function view(state: State): BlockView
 	local rows = rows_for(state)
 	local row = find_row(rows, state.selected)
@@ -3029,6 +3574,7 @@ local function view(state: State): BlockView
 	for _ in state.installed do
 		installed_count += 1
 	end
+	local counts = update_counts(state)
 
 	local fresh = if state.loading_catalog
 		then "Updating…"
@@ -3120,10 +3666,7 @@ local function view(state: State): BlockView
 				{ id = "discover", label = "Discover" },
 				{
 					id = "installed",
-					label = {
-						ui.span("Installed "),
-						ui.span(tostring(installed_count), "muted"),
-					},
+					label = installed_tab_label(installed_count, counts.outdated),
 				},
 			},
 		}),
@@ -3162,6 +3705,13 @@ local function view(state: State): BlockView
 	else
 		local jobs = update_jobs_for(state)
 		local updating = state.busy ~= nil and state.busy.op == "update_all"
+		if counts.checking > 0 and not updating then
+			table.insert(toolbar_children, ui.node("text", {
+				key = "update-status",
+				role = "store.update-status",
+				spans = { ui.span("Checking for updates…", "muted") },
+			}))
+		end
 		if #jobs > 0 or updating then
 			local label = if updating then "Updating…" else "Update all (" .. tostring(#jobs) .. ")"
 			table.insert(toolbar_children, ui.button(label, {
@@ -3173,6 +3723,17 @@ local function view(state: State): BlockView
 				title = "Update all outdated plugins",
 				actions = { click = "update_all" },
 			}))
+		end
+		if state.installed_loaded then
+			table.insert(toolbar_children, filter_menu(
+				state,
+				INSTALLED_SORT_ID,
+				INSTALLED_SORT_LABEL[state.installed_sort] or "Sort",
+				"Sort installed plugins",
+				"installed_sort",
+				INSTALLED_SORT_OPTIONS,
+				state.installed_sort
+			))
 		end
 	end
 	local toolbar = ui.node("row", {
@@ -3205,26 +3766,80 @@ local function view(state: State): BlockView
 		if state.error.detail and state.error.detail ~= "" then
 			table.insert(spans, ui.span("  " .. state.error.detail, "muted"))
 		end
-		table.insert(notices, ui.node("row", {
-			key = "error-notice",
-			role = "store.notice",
-			tone = "error",
-			gap = "sm",
-			align = "center",
-		}, {
+		local error_children: { Node } = {
 			ui.node("text", {
 				key = "text",
 				role = "store.notice-text",
 				grow = 1,
 				spans = spans,
 			}),
-			ui.button("Dismiss", {
-				key = "dismiss",
+		}
+		if state.error.retry and not state.busy then
+			table.insert(error_children, ui.button("Retry", {
+				key = "retry",
+				icon = "refresh",
+				variant = "default",
+				size = "sm",
+				actions = { click = "retry_error" },
+			}))
+		end
+		table.insert(error_children, ui.button("Copy", {
+			key = "copy",
+			variant = "quiet",
+			size = "sm",
+			title = "Copy error details",
+			actions = { click = "copy_error" },
+		}))
+		if state.error.full and state.error.full ~= "" and state.error.full ~= state.error.detail then
+			table.insert(error_children, ui.button(if state.error_open then "Hide" else "Details", {
+				key = "details",
 				variant = "quiet",
 				size = "sm",
-				actions = { click = "dismiss_error" },
-			}),
+				actions = { click = "toggle_error_detail" },
+			}))
+		end
+		table.insert(error_children, ui.button("Dismiss", {
+			key = "dismiss",
+			variant = "quiet",
+			size = "sm",
+			actions = { click = "dismiss_error" },
 		}))
+		table.insert(notices, ui.node("row", {
+			key = "error-notice",
+			role = "store.notice",
+			tone = "error",
+			gap = "sm",
+			align = "center",
+			wrap = true,
+		}, error_children))
+		if state.error_open and state.error.full and state.error.full ~= "" then
+			table.insert(notices, ui.node("col", {
+				key = "error-detail",
+				role = "store.problems",
+			}, {
+				ui.node("text", {
+					key = "text",
+					role = "store.problem",
+					spans = { ui.span(state.error.full, "muted") },
+				}),
+			}))
+		end
+	end
+	if state.tab == "installed" and counts.failed > 0 and state.installed_loaded and not (state.busy and state.busy.op == "update_all") then
+		table.insert(notices, notice_node(
+			"updates-notice",
+			"warning",
+			"Couldn't check for updates.",
+			plural(counts.failed, "plugin", "plugins") .. " could not be checked.",
+			{
+				{
+					label = "Retry",
+					act = "recheck_updates",
+					busy = counts.checking > 0,
+					disabled = state.busy ~= nil or state.loading_installed,
+				},
+			}
+		))
 	end
 	if state.tab == "installed" and state.installed_problem and state.installed_loaded then
 		table.insert(notices, notice_node(
@@ -3277,19 +3892,43 @@ local function view(state: State): BlockView
 	end
 	local progress: Node? = nil
 	if state.busy then
+		local proc = state.proc
+		local cancelling = proc ~= nil and proc.cancelling == true
+		local progress_text: string
+		if cancelling then
+			progress_text = "Cancelling " .. state.busy.name .. "…"
+		else
+			progress_text = busy_progress_text(state.busy)
+			local elapsed = busy_elapsed_text(state.busy)
+			if elapsed ~= "" then
+				progress_text ..= "  ·  " .. elapsed
+			end
+		end
+		local progress_children: { Node } = {
+			ui.node("text", {
+				key = "text",
+				role = "store.progress-text",
+				grow = 1,
+				spans = { ui.span(progress_text, "strong") },
+			}),
+		}
+		if proc ~= nil and proc.child ~= nil then
+			table.insert(progress_children, ui.button(if cancelling then "Cancelling…" else "Cancel", {
+				key = "cancel",
+				variant = "quiet",
+				size = "sm",
+				disabled = if cancelling then "Stopping the command" else nil,
+				title = "Stop this operation",
+				actions = { click = "cancel_operation" },
+			}))
+		end
 		progress = ui.node("row", {
 			key = "progress",
 			role = "store.progress",
 			gap = "sm",
 			align = "center",
-		}, {
-			ui.node("text", {
-				key = "text",
-				role = "store.progress-text",
-				grow = 1,
-				spans = { ui.span(busy_progress_text(state.busy), "strong") },
-			}),
-		})
+			wrap = true,
+		}, progress_children)
 	end
 
 	local body = ui.node("row", {
@@ -3306,16 +3945,19 @@ local function view(state: State): BlockView
 	if progress then
 		table.insert(main_children, progress)
 	end
-	if state.help_open then
-		table.insert(main_children, help_node())
-	end
 	for _, notice in notices do
 		table.insert(main_children, notice)
 	end
 	table.insert(main_children, body)
 
+	local layer: Node? = nil
+	if state.help_open then
+		layer = help_layer()
+	end
+
 	return {
 		main = ui.node("col", { key = "root" }, main_children),
+		layer = layer,
 	}
 end
 
@@ -3345,6 +3987,9 @@ tern.block.define("store", {
 		refresh_installed(state)
 		refresh_catalog(state)
 		schedule_catalog_refresh(state)
+		if state.busy then
+			ensure_busy_tick(state)
+		end
 		return state
 	end,
 	unmount = function(state: State, _cx: BlockCx)
