@@ -36,8 +36,9 @@ Tern 通过 `TERN_EXE` 找到自身的 CLI。安装和更新时，宿主还需�
 - **已安装**（Installed）列出 Tern 插件文件夹中的所有插件，包括不在社区目录中的插件，以及通过 `tern plugin link` 链接的本地检出。默认将有更新的插件排在前面，也可在排序菜单中切换为按名称排序。
 - **更新检查**将每个已安装副本记录的提交与 GitHub 上仓库的最新提交进行比较。**Installed** 标签会显示可用更新数量，检查进行中时工具栏会给出提示，检查失败时提供 **Retry**（重试），不会误报所有插件都已是最新。过期的插件显示 **Update available**（有可用更新），**Update all**（全部更新）或 `Shift+U` 会依次更新所有过期副本。已是最新的副本提供 **Reinstall**（重新安装）。
 - **已安装副本**即使不在目录中，也仍可从安装时记录的 origin 更新。**Remove**（移除）会要求行内确认（`y` / `n` 也可用）。
+- **商店更新**最多每天检查一次本仓库的清单。有新版本时，列表上方会显示提示条：**Update now**（立即更新）会安装新版本并重新加载插件，链接的检出显示 **Copy git pull**，改为复制 `git pull --ff-only`；**Dismiss**（忽略）会隐藏该版本的提示。
 - **链接的检出**显示 **Linked**（已链接，当 git origin 匹配目录条目时在发现中也会显示）、其路径，以及 **Unlink**（取消链接）操作，取消链接会将检出保留在磁盘上。
-- 商店会隐藏自身的 **Remove** 和 **Update** 操作，因此无法在打开时卸载或替换自己。
+- 商店会隐藏自身的 **Remove** 和针对单个插件的 **Update** 操作；自身更新通过列表上方的更新提示条完成。
 - 操作进度会持续显示在窗格上方，包含已用时间和 **Cancel**（取消）按钮。安装、更新或移除失败时提供 **Retry**（重试）、复制错误详情以及展开完整命令输出。
 - 按 `?` 或 **Shortcuts**（快捷键）打开键盘快捷键对话框；对话框打开时按键不会作用到后面的商店。
 
@@ -68,7 +69,7 @@ Tern 通过 `TERN_EXE` 找到自身的 CLI。安装和更新时，宿主还需�
 
 ## 数据与隐私
 
-目录从 GitHub 上 Awesome Tern 的 `list.yml` 和 `metadata.json` 获取。不会发送任何与你账户相关的信息。插件安装会克隆你选择的公开 GitHub 仓库。检查更新时，商店还会向 GitHub 查询每个已安装插件所记录 origin 的最新提交（`git ls-remote`）。商店仅读取 Tern 的插件文件夹，以显示链接和来源信息。
+目录从 GitHub 上 Awesome Tern 的 `list.yml` 和 `metadata.json` 获取。不会发送任何与你账户相关的信息。插件安装会克隆你选择的公开 GitHub 仓库。检查更新时，商店还会向 GitHub 查询每个已安装插件所记录 origin 的最新提交（`git ls-remote`）。商店仅读取 Tern 的插件文件夹，以显示链接和来源信息。商店每天最多还会从 `raw.githubusercontent.com` 获取一次本仓库的 `plugin.toml` 以检查新版本；设置 `PLUGIN_STORE_UPDATE_URL=off` 可禁用该检查，也可将其指向其他清单地址。
 
 Awesome Tern 是一个独立的社区项目。目录条目、描述和截图归其作者所有。
 
@@ -87,11 +88,7 @@ Awesome Tern 是一个独立的社区项目。目录条目、描述和截图归�
 tern plugin reload plugin-store
 ```
 
-运行场景测试：
-
-```sh
-tern plugin test .
-```
+运行场景测试：`./tests/run.sh`（脚本会设置 `PLUGIN_STORE_UPDATE_URL=off`，使更新检查保持离线）。
 
 ## 许可证
 

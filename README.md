@@ -35,8 +35,9 @@ Tern finds its own CLI through `TERN_EXE`. For installs and updates, the host al
 - **Installed** lists every plugin in Tern’s plugin folder, including plugins that are not in the community catalog and local checkouts linked with `tern plugin link`. It sorts outdated plugins first by default; switch to **Name** from the sort menu.
 - **Update checks** compare each installed copy’s recorded commit with the repository’s latest commit on GitHub. The **Installed** tab shows how many updates are available, the toolbar shows while checks run, and a failed check offers **Retry** instead of reporting plugins up to date. Outdated plugins show **Update available**, and **Update all** or `Shift+U` updates every outdated copy in turn. An up-to-date copy offers **Reinstall**.
 - **Installed copies** that are not in the catalog can still be updated from the origin recorded at install time. **Remove** asks for an inline confirmation (`y` / `n` work too).
+- **Store updates** check this repository’s manifest at most once a day. When a newer version is available, a bar above the list offers **Update now** to install it and reload the plugin, or **Copy git pull** for a linked checkout; **Dismiss** hides the notice for that version.
 - **Linked checkouts** show **Linked** (in Discover too, when their git origin matches a catalog entry), their path and an **Unlink** action that leaves the checkout on disk.
-- The store hides its own **Remove** and **Update** actions so it cannot uninstall or replace itself while open.
+- The store hides its own **Remove** and per-plugin **Update** actions; its own updates come from the update bar above the list.
 - Operation progress stays visible above the panes with elapsed time and a **Cancel** button. A failed install, update or removal offers **Retry**, copies its details, and expands the full command output.
 - Press `?` or **Shortcuts** for a keyboard shortcut dialog; keys no longer act on the store behind it.
 
@@ -67,7 +68,7 @@ Clicking a row selects it; on compact panes a second tap (double-click) or **Ent
 
 ## Data and privacy
 
-The catalog is fetched from Awesome Tern’s `list.yml` and `metadata.json` on GitHub. Nothing about your account is sent. Plugin installs clone the public GitHub repositories you choose. To check for updates, the store also asks GitHub for the latest commit of each installed plugin’s recorded origin (`git ls-remote`). The store only reads Tern’s plugin folder to show link and origin information.
+The catalog is fetched from Awesome Tern’s `list.yml` and `metadata.json` on GitHub. Nothing about your account is sent. Plugin installs clone the public GitHub repositories you choose. To check for updates, the store also asks GitHub for the latest commit of each installed plugin’s recorded origin (`git ls-remote`). The store only reads Tern’s plugin folder to show link and origin information. At most once a day the store also fetches this repository’s `plugin.toml` from `raw.githubusercontent.com` to look for a newer version; set `PLUGIN_STORE_UPDATE_URL=off` to disable that check, or point it at another manifest URL.
 
 Awesome Tern is a separate community project. Catalog entries, descriptions and screenshots belong to their authors.
 
@@ -86,11 +87,7 @@ Reload it in Tern with **Reload plugins** or:
 tern plugin reload plugin-store
 ```
 
-Run the scenario tests with:
-
-```sh
-tern plugin test .
-```
+Run the scenario tests with `./tests/run.sh` (it sets `PLUGIN_STORE_UPDATE_URL=off` so update checks stay offline).
 
 ## License
 

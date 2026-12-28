@@ -1,7 +1,7 @@
 schema = 1
 id = "plugin-store"
 name = "Plugin Store"
-version = "0.1.0"
+version = "0.2.0"
 description = "Browse Awesome Tern and install, update or remove community plugins."
 icon = "package"
 host = "host.luau"

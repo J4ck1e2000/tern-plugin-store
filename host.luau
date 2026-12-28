@@ -22,6 +22,14 @@ local REMOTE_TIMEOUT_MS = 15000
 local REMOTE_TTL = 300
 local CATALOG_REFRESH_CHECK_MS = 15 * 60 * 1000
 local CATALOG_TTL = 30 * 60
+local UPDATE_CHECK_S = 24 * 60 * 60
+local UPDATE_FETCH_TIMEOUT_MS = 10 * 1000
+local UPDATE_INSTALL_TIMEOUT_MS = 120 * 1000
+local UPDATE_SOURCE = "github.com/J4ck1e2000/tern-plugin-store"
+local UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/J4ck1e2000/tern-plugin-store/main/plugin.toml"
+local UPDATE_CHECKED_KEY = "update_checked_at"
+local UPDATE_LATEST_KEY = "update_latest"
+local UPDATE_DISMISSED_KEY = "update_dismissed"
 
 local LIST_PREFIX = "main.body.listpane.list."
 local SEARCH_ID = "main.toolbar.search"
@@ -156,6 +164,11 @@ type State = {
 	error: ErrorInfo?,
 	error_open: boolean,
 	retry_op: RetryOp?,
+	current_version: string?,
+	update_latest: string?,
+	update_linked: boolean,
+	update_busy: boolean,
+	update_checking: boolean,
 }
 
 -- A pane ID survives Restart; the state object identifies this block run.
@@ -410,6 +423,11 @@ local function new_state(cx: BlockCx, saved: any): State
 		error = nil,
 		error_open = false,
 		retry_op = nil,
+		current_version = nil,
+		update_latest = nil,
+		update_linked = false,
+		update_busy = false,
+		update_checking = false,
 	}
 	if type(saved) == "table" then
 		if saved.tab == "installed" then
@@ -1379,6 +1397,221 @@ local function finished_full(fin: Finished): string
 	return finished_problem(fin)
 end
 
+-- ------------------------------------------------------------------ self update
+-- The store checks its own manifest on the default branch for a newer version
+-- once a day, shows a banner, and installs it on request. Linked checkouts
+-- update with git instead.
+
+local function manifest_version(text: string): string?
+	for line in string.gmatch(text, "[^\r\n]+") do
+		local version = string.match(line, '^%s*version%s*=%s*"([^"]+)"%s*$')
+			or string.match(line, "^%s*version%s*=%s*'([^']+)'%s*$")
+		if version and version ~= "" then
+			return version
+		end
+	end
+	return nil
+end
+
+local function read_local_version(): string?
+	local text = read_text_file(tern.plugin.dir .. "/plugin.toml", 65536)
+	if not text then
+		return nil
+	end
+	return manifest_version(text)
+end
+
+local function version_numbers(version: string): { number }?
+	local major, minor, patch = string.match(version, "^[vV]?(%d+)%.(%d+)%.(%d+)")
+	if not major or not minor or not patch then
+		return nil
+	end
+	return { tonumber(major) or 0, tonumber(minor) or 0, tonumber(patch) or 0 }
+end
+
+local function is_newer_version(candidate: string, current: string?): boolean
+	if not current then
+		return false
+	end
+	local a = version_numbers(candidate)
+	local b = version_numbers(current)
+	if not a or not b then
+		return false
+	end
+	for i = 1, 3 do
+		if a[i] ~= b[i] then
+			return a[i] > b[i]
+		end
+	end
+	return false
+end
+
+local function update_manifest_url(): string?
+	local override = tern.getenv("PLUGIN_STORE_UPDATE_URL")
+	if override == nil then
+		return UPDATE_MANIFEST_URL
+	end
+	local url = catalog.trim(override)
+	if url == "" or url == "off" then
+		return nil
+	end
+	return url
+end
+
+local function linked_checkout(): boolean
+	-- Installed copies from git carry .tern-origin.json; a checkout with .git
+	-- is what `tern plugin link` points at, and install --force refuses to
+	-- replace it.
+	return not tern.fs.exists(tern.plugin.dir .. "/.tern-origin.json")
+		and tern.fs.exists(tern.plugin.dir .. "/.git")
+end
+
+local function saved_update_available(current_version: string?): string?
+	if not current_version then
+		return nil
+	end
+	local ok_latest, stored_latest = pcall(tern.kv.get, UPDATE_LATEST_KEY)
+	local ok_dismissed, dismissed = pcall(tern.kv.get, UPDATE_DISMISSED_KEY)
+	if
+		ok_latest
+		and type(stored_latest) == "string"
+		and is_newer_version(stored_latest, current_version)
+		and not (ok_dismissed and dismissed == stored_latest)
+	then
+		return stored_latest
+	end
+	return nil
+end
+
+local function dismiss_update(state: State)
+	if state.update_busy or not state.update_latest then
+		return
+	end
+	if state.error and state.error.retry == "self_update" then
+		state.error = nil
+		state.error_open = false
+	end
+	pcall(tern.kv.set, UPDATE_DISMISSED_KEY, state.update_latest)
+	state.update_latest = nil
+	state.cx:render()
+end
+
+local function maybe_check_update(state: State)
+	if not alive(state) or state.update_checking or state.update_busy then
+		return
+	end
+	local url = update_manifest_url()
+	if not url or not state.current_version then
+		return
+	end
+	local now = os.time()
+	local ok_checked, checked = pcall(tern.kv.get, UPDATE_CHECKED_KEY)
+	if ok_checked and type(checked) == "number" and checked <= now and now - checked < UPDATE_CHECK_S then
+		return
+	end
+	pcall(tern.kv.set, UPDATE_CHECKED_KEY, now)
+	state.update_checking = true
+	http_get(url, UPDATE_FETCH_TIMEOUT_MS, function(result: FetchResult)
+		state.update_checking = false
+		if not alive(state) then
+			return
+		end
+		if result.error or result.status ~= 200 then
+			return
+		end
+		local latest = manifest_version(result.body)
+		if not latest then
+			return
+		end
+		pcall(tern.kv.set, UPDATE_LATEST_KEY, latest)
+		local next_latest = saved_update_available(state.current_version)
+		if next_latest ~= state.update_latest then
+			state.update_latest = next_latest
+			state.cx:render()
+		end
+	end)
+end
+
+local function self_update_problem(result: ProcessResult): (string, string)
+	local text = if result.stderr ~= "" then result.stderr else result.stdout
+	local clean = string.gsub(text, "\r\n", "\n")
+	local full = catalog.trim(clean)
+	local detail: string
+	if result.timed_out then
+		detail = "The Tern CLI did not finish within two minutes."
+	else
+		detail = if full ~= "" then catalog.first_lines(full, 5) else ""
+		if detail == "" then
+			detail = "Tern CLI exited with status " .. tostring(result.status) .. "."
+		end
+	end
+	if full == "" then
+		full = detail
+	end
+	return detail, full
+end
+
+local function start_self_update(state: State, cx: BlockCx)
+	if state.update_busy or not state.update_latest or state.busy then
+		return
+	end
+	if state.update_linked then
+		cx:copy("git pull --ff-only")
+		cx:toast("success", "Copied", "git pull --ff-only")
+		return
+	end
+	state.update_busy = true
+	state.confirm = nil
+	state.error = nil
+	state.error_open = false
+	state.retry_op = nil
+	state.cx:render()
+	-- A successful install reloads the plugin while the command is still
+	-- running: save now so the restarted block comes back to the same view.
+	cx:save()
+	local ok_run, err = pcall(tern.process.run, {
+		tern_bin(), "plugin", "install", UPDATE_SOURCE, "--force",
+	}, {
+		cwd = tern.plugin.data,
+		timeout_ms = UPDATE_INSTALL_TIMEOUT_MS,
+		env = { GIT_TERMINAL_PROMPT = "0", NO_COLOR = "1" },
+	}, function(result: ProcessResult)
+		if not alive(state) then
+			return
+		end
+		state.update_busy = false
+		if result.status == 0 and not result.timed_out then
+			state.update_latest = nil
+			state.error = nil
+			state.error_open = false
+			state.retry_op = nil
+			pcall(tern.kv.set, UPDATE_LATEST_KEY, nil)
+			state.cx:render()
+			state.cx:toast("success", "Plugin Store updated", "Latest version from GitHub")
+		else
+			local detail, full = self_update_problem(result)
+			set_error(state, {
+				title = "Couldn't update Plugin Store",
+				detail = detail,
+				full = full,
+				retry = "self_update",
+			})
+			state.cx:render()
+			state.cx:toast("error", state.error.title, detail)
+		end
+	end)
+	if not ok_run then
+		state.update_busy = false
+		set_error(state, {
+			title = "Couldn't update Plugin Store",
+			detail = catalog.first_lines(tostring(err), 1),
+			retry = "self_update",
+		})
+		state.cx:render()
+		state.cx:toast("error", state.error.title, state.error.detail)
+	end
+end
+
 -- Runs a command through `tern.process.spawn` so it can be cancelled and its
 -- output kept for error details. `on_done` only runs while `state` is alive.
 local function start_child(state: State, argv: { string }, on_done: (Finished) -> ())
@@ -1760,7 +1993,7 @@ end
 -- ------------------------------------------------------------------ operations
 
 local function start_operation(state: State, argv: { string }, busy: Busy)
-	if state.busy then
+	if state.busy or state.update_busy then
 		return
 	end
 	state.confirm = nil
@@ -1855,7 +2088,7 @@ end
 
 local function confirm_action(state: State, cx: BlockCx)
 	local confirm = state.confirm
-	if not confirm or state.busy then
+	if not confirm or state.busy or state.update_busy then
 		return
 	end
 	local row = selected_row(state)
@@ -1886,7 +2119,7 @@ local function confirm_action(state: State, cx: BlockCx)
 end
 
 local function start_install(state: State, cx: BlockCx): boolean
-	if state.busy then
+	if state.busy or state.update_busy then
 		return false
 	end
 	local row = selected_row(state)
@@ -1910,7 +2143,7 @@ local function start_install(state: State, cx: BlockCx): boolean
 end
 
 local function start_update(state: State, cx: BlockCx): boolean
-	if state.busy then
+	if state.busy or state.update_busy then
 		return false
 	end
 	local row = selected_row(state)
@@ -1939,7 +2172,7 @@ local function start_update(state: State, cx: BlockCx): boolean
 end
 
 local function start_update_all(state: State, cx: BlockCx): boolean
-	if state.busy then
+	if state.busy or state.update_busy then
 		return false
 	end
 	local jobs = update_jobs_for(state)
@@ -2216,7 +2449,7 @@ local function switch_tab(state: State, tab: string, cx: BlockCx)
 	state.error = nil
 	state.error_open = false
 	sync_selection(state)
-	if tab == "installed" and not state.loading_installed and not state.busy then
+	if tab == "installed" and not state.loading_installed and not state.busy and not state.update_busy then
 		refresh_installed(state)
 	end
 	leave_search(state, cx)
@@ -2258,7 +2491,7 @@ local function switch_installed_sort(state: State, sort: string, cx: BlockCx)
 end
 
 local function refresh_all(state: State, cx: BlockCx)
-	if state.busy then
+	if state.busy or state.update_busy then
 		return
 	end
 	leave_search(state, cx)
@@ -2267,19 +2500,24 @@ local function refresh_all(state: State, cx: BlockCx)
 	state.error = nil
 	state.error_open = false
 	state.retry_op = nil
+	maybe_check_update(state)
 	refresh_catalog(state)
 	refresh_installed(state, true)
 end
 
 local function retry_error(state: State, cx: BlockCx)
 	local err = state.error
-	if not err or state.busy then
+	if not err or state.busy or state.update_busy then
 		return
 	end
 	state.error = nil
 	state.error_open = false
 	local op = state.retry_op
 	state.retry_op = nil
+	if err.retry == "self_update" then
+		start_self_update(state, cx)
+		return
+	end
 	if err.retry == "op" and op then
 		if op.update_all then
 			start_update_all(state, cx)
@@ -2421,7 +2659,7 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 		end
 		return start_update(state, cx)
 	elseif k == "x" then
-		if state.busy then
+		if state.busy or state.update_busy then
 			return false
 		end
 		local row = selected_row(state)
@@ -2446,7 +2684,7 @@ local function key_handler(state: State, key: Key, cx: BlockCx): boolean?
 		end
 		return false
 	elseif k == "r" then
-		if state.busy then
+		if state.busy or state.update_busy then
 			return false
 		end
 		refresh_all(state, cx)
@@ -2531,6 +2769,13 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 			start_update(state, cx)
 		elseif act == "update_all" then
 			start_update_all(state, cx)
+		elseif act == "update_plugin" then
+			start_self_update(state, cx)
+		elseif act == "copy_update_cmd" then
+			cx:copy("git pull --ff-only")
+			cx:toast("success", "Copied", "git pull --ff-only")
+		elseif act == "dismiss_update" then
+			dismiss_update(state)
 		elseif act == "remove" then
 			ask_confirm(state, cx, "remove")
 		elseif act == "unlink" then
@@ -2574,7 +2819,7 @@ local function event_handler(state: State, ev: UiEvent, cx: BlockCx)
 		elseif act == "cancel_operation" then
 			cancel_operation(state)
 		elseif act == "recheck_updates" then
-			if not state.busy then
+			if not state.busy and not state.update_busy then
 				refresh_remote_heads(state, true)
 				state.cx:render()
 			end
@@ -2685,6 +2930,9 @@ local function folder_button(state: State, inst: any, labelled: boolean?): Node?
 end
 
 local function blocked_reason(state: State, is_busy: boolean): string?
+	if state.update_busy then
+		return "Plugin Store is updating"
+	end
 	if state.busy and not is_busy then
 		return "A plugin operation is in progress"
 	end
@@ -3567,6 +3815,74 @@ local function installed_tab_label(count: number, outdated: number): { any }
 	return label
 end
 
+local function update_view(state: State): Node?
+	local latest = state.update_latest
+	if not latest then
+		return nil
+	end
+	local spans: { any } = {
+		ui.span(
+			if state.update_busy then "Updating to v" .. latest .. "…" else "Update available: v" .. latest,
+			"accent"
+		),
+	}
+	if not state.update_busy then
+		if state.current_version then
+			table.insert(spans, ui.span("  ·  current v" .. state.current_version, "muted"))
+		end
+		if state.update_linked then
+			table.insert(spans, ui.span("  ·  linked checkout", "muted"))
+		end
+	end
+	local children: { Node } = {
+		ui.node("icon", { key = "icon", name = "download", tone = "accent" }),
+		ui.node("text", {
+			key = "text",
+			role = "store.notice-text",
+			grow = 1,
+			spans = spans,
+		}),
+	}
+	if state.update_linked then
+		table.insert(children, ui.button("Copy git pull", {
+			key = "copy-update",
+			icon = "copy",
+			size = "sm",
+			disabled = if state.update_busy then "Updating Plugin Store" else nil,
+			actions = { click = "copy_update_cmd" },
+		}))
+	else
+		table.insert(children, ui.button("Update now", {
+			key = "update-now",
+			icon = "download",
+			variant = "primary",
+			size = "sm",
+			busy = state.update_busy,
+			disabled = if state.update_busy then "Updating Plugin Store"
+				elseif state.busy then "A plugin operation is in progress"
+				else nil,
+			actions = { click = "update_plugin" },
+		}))
+	end
+	table.insert(children, ui.button(nil, {
+		key = "update-dismiss",
+		icon = "x",
+		variant = "quiet",
+		size = "sm",
+		title = "Dismiss",
+		aria = "Dismiss update notice",
+		disabled = if state.update_busy then "Updating Plugin Store" else nil,
+		actions = { click = "dismiss_update" },
+	}))
+	return ui.node("row", {
+		key = "update",
+		role = "store.update",
+		gap = "sm",
+		align = "center",
+		wrap = true,
+	}, children)
+end
+
 local function view(state: State): BlockView
 	local rows = rows_for(state)
 	local row = find_row(rows, state.selected)
@@ -3619,12 +3935,14 @@ local function view(state: State): BlockView
 		variant = "quiet",
 		title = "Refresh catalog (R)",
 		aria = "Refresh catalog",
-		busy = state.loading_catalog and state.busy == nil,
-		disabled = if state.busy ~= nil
-			then "A plugin operation is in progress"
-			elseif state.loading_installed and not state.loading_catalog
-				then "Refreshing installed plugins"
-				else nil,
+		busy = state.loading_catalog and state.busy == nil and not state.update_busy,
+		disabled = if state.update_busy
+			then "Plugin Store is updating"
+			elseif state.busy ~= nil
+				then "A plugin operation is in progress"
+				elseif state.loading_installed and not state.loading_catalog
+					then "Refreshing installed plugins"
+					else nil,
 		actions = { click = "refresh" },
 	}))
 	local head = ui.node("row", {
@@ -3719,7 +4037,10 @@ local function view(state: State): BlockView
 				icon = "refresh",
 				variant = "default",
 				busy = updating,
-				disabled = if state.busy and not updating then "A plugin operation is in progress" else nil,
+				disabled = if state.update_busy
+					then "Plugin Store is updating"
+					elseif state.busy and not updating then "A plugin operation is in progress"
+					else nil,
 				title = "Update all outdated plugins",
 				actions = { click = "update_all" },
 			}))
@@ -3745,6 +4066,10 @@ local function view(state: State): BlockView
 	}, toolbar_children)
 
 	local notices: { Node } = {}
+	local update = update_view(state)
+	if update then
+		table.insert(notices, update)
+	end
 	if state.catalog_problem then
 		table.insert(notices, notice_node(
 			"catalog-notice",
@@ -3836,7 +4161,7 @@ local function view(state: State): BlockView
 					label = "Retry",
 					act = "recheck_updates",
 					busy = counts.checking > 0,
-					disabled = state.busy ~= nil or state.loading_installed,
+					disabled = state.busy ~= nil or state.update_busy or state.loading_installed,
 				},
 			}
 		))
@@ -3968,8 +4293,10 @@ local function schedule_catalog_refresh(state: State)
 		if not alive(state) then
 			return
 		end
+		maybe_check_update(state)
 		if
 			not state.busy
+			and not state.update_busy
 			and not state.loading_catalog
 			and os.time() - (state.catalog_fetched_at or 0) >= CATALOG_TTL
 		then
@@ -3982,10 +4309,14 @@ end
 tern.block.define("store", {
 	init = function(cx: BlockCx, _args: { string }, saved: any): State
 		local state = new_state(cx, saved)
+		state.current_version = read_local_version()
+		state.update_latest = saved_update_available(state.current_version)
+		state.update_linked = linked_checkout()
 		running[cx.pane] = state
 		load_cache(state)
 		refresh_installed(state)
 		refresh_catalog(state)
+		maybe_check_update(state)
 		schedule_catalog_refresh(state)
 		if state.busy then
 			ensure_busy_tick(state)
